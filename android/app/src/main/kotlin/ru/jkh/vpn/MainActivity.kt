@@ -1,12 +1,15 @@
 package ru.jkh.vpn
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.TrafficStats
 import android.net.VpnService
-import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -19,6 +22,20 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private val channel = "ru.jkh.vpn/native"
     private var pendingOptions: JSONObject? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Android 13+: без этого разрешения уведомление VPN не покажется в шторке.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATIONS,
+            )
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -105,35 +122,14 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQUEST_VPN = 24
+        private const val REQUEST_NOTIFICATIONS = 25
 
-        private var startedAt = 0L
-        private var startedCharge = 0
         private var lastNetAt = 0L
         private var lastNetRx = 0L
         private var lastNetTx = 0L
 
         fun sampleMetrics(context: Context, connected: Boolean): Map<String, Any?> {
             val now = android.os.SystemClock.elapsedRealtime()
-            val battery = context.getSystemService(BatteryManager::class.java)
-            val onBattery = battery != null && !battery.isCharging
-            val charge = battery
-                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-                ?: Int.MIN_VALUE
-            val capacity = battery
-                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                ?: Int.MIN_VALUE
-
-            var rate: Double? = null
-            if (!connected || !onBattery || charge <= 0 || capacity <= 0 || capacity > 100) {
-                startedAt = 0
-            } else if (startedAt == 0L || charge > startedCharge) {
-                startedAt = now
-                startedCharge = charge
-            } else if (now - startedAt >= 300_000 && startedCharge > charge) {
-                rate = (startedCharge - charge) * capacity * 3_600_000.0 / (charge * (now - startedAt))
-            }
-
-            val memory = if (connected) JkhVpnService.memoryBytes() else null
 
             // Скорость: разница счётчиков трафика приложения (в нём работает Xray).
             var downloadBps: Double? = null
@@ -157,9 +153,6 @@ class MainActivity : FlutterActivity() {
             }
 
             return mapOf(
-                "memory" to memory,
-                "onBattery" to onBattery,
-                "batteryRate" to rate,
                 "downloadBps" to downloadBps,
                 "uploadBps" to uploadBps,
             )

@@ -27,7 +27,7 @@ const String kCoreVersion = '—';
 
 /// Happ первым токеном: Pasarguard отдаёт Xray JSON только если UA
 /// начинается с `Happ`, иначе возвращает обычный список ссылок.
-const String kHappUserAgent = 'Happ/3.0';
+const String kHappUserAgent = 'Happ/4.8.3';
 
 /// User-Agent подписки: Happ (его узнаёт провайдер), наш продукт, устройство.
 String userAgent() =>

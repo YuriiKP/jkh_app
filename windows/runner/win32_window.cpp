@@ -263,6 +263,11 @@ void Win32Window::SetQuitOnClose(bool quit_on_close) {
   quit_on_close_ = quit_on_close;
 }
 
+// static
+const wchar_t* Win32Window::GetWindowClassName() {
+  return kWindowClassName;
+}
+
 bool Win32Window::OnCreate() {
   // No-op; provided for subclasses.
   return true;

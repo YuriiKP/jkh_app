@@ -15,6 +15,7 @@ import 'models.dart';
 import 'paper.dart';
 import 'parser.dart';
 import 'ping.dart';
+import 'server_link.dart';
 import 'settings_sheet.dart';
 import 'store.dart';
 import 'vpn_config.dart';
@@ -28,7 +29,10 @@ final RegExp _directLink = RegExp(
 class _SubscriptionResult {
   final List<Server> servers;
   final String? announce;
-  const _SubscriptionResult(this.servers, {this.announce});
+
+  /// Заголовок подписки из ответа провайдера (`Profile-Title`).
+  final String? title;
+  const _SubscriptionResult(this.servers, {this.announce, this.title});
 }
 
 /// Декодирует значение заголовка вроде `Announce: base64:...`.
@@ -112,12 +116,20 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Последний успешный список по каждой подписке. Если обновление не удалось,
   /// старые серверы остаются в списке — иначе подключённым нечем отключиться.
   final Map<String, List<Server>> _lastGood = {};
+
+  /// Всё, что относится к конкретной подписке: заголовок из `Profile-Title`,
+  /// объявление провайдера, текст ошибки и идёт ли обновление.
+  final Map<String, String?> _titles = {};
+  final Map<String, String?> _announces = {};
+  final Map<String, String> _sourceErrors = {};
+  final Set<String> _refreshing = {};
+
   String _search = '';
   final Map<String, bool> _collapsed = {};
+  final Map<String, bool> _providerCollapsed = {};
   Server? _selected;
   bool _loading = true;
   String? _notice;
-  String? _announce;
   String _coreVersion = '—';
   bool _pinging = false;
 
@@ -211,36 +223,71 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _refresh() async {
-    setState(() {
-      _loading = true;
-      _notice = null;
-    });
-    final failures = <String>[];
-    String? announce;
-    // Кэш удалённых подписок больше не нужен.
-    _lastGood.removeWhere((source, _) => !_settings.sources.contains(source));
+    setState(() => _loading = true);
+    _pruneRemovedSources();
     for (final source in _settings.sources) {
-      try {
-        final result = await _fetchSource(source);
-        _lastGood[source] = result.servers;
-        announce ??= result.announce;
-      } catch (e) {
-        // Список этой подписки не трогаем: показываем последний удачный.
-        failures.add(e.toString().replaceFirst('Exception: ', ''));
-      }
+      await _loadSource(source);
     }
-    final all = [for (final source in _settings.sources) ...?_lastGood[source]];
+    if (!mounted) return;
     setState(() {
-      _servers = all;
-      _selected = nextSelection(all, _selected, connected: _vpn.connected);
-      _announce = announce;
       _loading = false;
-      _notice = failures.isEmpty
-          ? null
-          : 'Не удалось обновить '
-                '${failures.length == 1 ? 'подписку' : 'часть подписок'}: '
-                '${failures.first}';
+      _rebuildServers();
     });
+  }
+
+  /// Обновляет одну подписку — кнопка в шапке блока провайдера.
+  Future<void> _refreshSource(String source) async {
+    if (_refreshing.contains(source)) return;
+    setState(() => _refreshing.add(source));
+    await _loadSource(source);
+    if (!mounted) return;
+    setState(() {
+      _refreshing.remove(source);
+      _rebuildServers();
+    });
+  }
+
+  /// Тянет одну подписку. При ошибке её прежний список остаётся в UI.
+  Future<void> _loadSource(String source) async {
+    try {
+      final result = await _fetchSource(source);
+      _lastGood[source] = result.servers;
+      _titles[source] = result.title;
+      _announces[source] = result.announce;
+      _sourceErrors.remove(source);
+    } catch (e) {
+      _sourceErrors[source] = _errorText(e);
+    }
+  }
+
+  /// Текст ошибки без технического префикса («Exception: », «FormatException: »).
+  static String _errorText(Object error) {
+    if (error is FormatException) return error.message;
+    return error.toString().replaceFirst(RegExp(r'^\w*Exception: '), '');
+  }
+
+  void _rebuildServers() {
+    final all = [for (final source in _settings.sources) ...?_lastGood[source]];
+    _servers = all;
+    _selected = nextSelection(all, _selected, connected: _vpn.connected);
+  }
+
+  void _forgetSource(String source) {
+    _lastGood.remove(source);
+    _titles.remove(source);
+    _announces.remove(source);
+    _sourceErrors.remove(source);
+    _providerCollapsed.remove(source);
+    _refreshing.remove(source);
+  }
+
+  void _pruneRemovedSources() {
+    final known = <String>{..._lastGood.keys, ..._titles.keys, ..._announces.keys};
+    for (final source in known) {
+      if (!_settings.sources.contains(source)) _forgetSource(source);
+    }
+    _sourceErrors.removeWhere((s, _) => !_settings.sources.contains(s));
+    _providerCollapsed.removeWhere((s, _) => !_settings.sources.contains(s));
   }
 
   Future<_SubscriptionResult> _fetchSource(String source) async {
@@ -286,6 +333,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return _SubscriptionResult(
       parseSubscription(utf8.decode(response.bodyBytes)),
       announce: _decodeHeaderValue(response.headers['announce']),
+      title: _decodeHeaderValue(response.headers['profile-title']),
     );
   }
 
@@ -315,7 +363,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final next = _settings.copyWith(sources: [..._settings.sources, source]);
     setState(() => _settings = next);
     await _store.save(next);
-    await _refresh();
+    await _refreshSource(source);
   }
 
   Future<void> _openSettings() async {
@@ -358,9 +406,12 @@ class _HomeScreenState extends State<HomeScreen> {
           final next = _settings.copyWith(
             sources: _settings.sources.where((s) => s != source).toList(),
           );
-          setState(() => _settings = next);
+          setState(() {
+            _settings = next;
+            _forgetSource(source);
+            _rebuildServers();
+          });
           await _store.save(next);
-          await _refresh();
           return true;
         },
       ),
@@ -377,6 +428,16 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_pinging) return;
     setState(() => _pinging = true);
     await Future.wait(_servers.map(_pingOne));
+    if (mounted) setState(() => _pinging = false);
+  }
+
+  /// Пинг только серверов одной подписки — кнопка в шапке блока.
+  Future<void> _pingSource(String source) async {
+    if (_pinging) return;
+    final servers = _lastGood[source] ?? const <Server>[];
+    if (servers.isEmpty) return;
+    setState(() => _pinging = true);
+    await Future.wait(servers.map(_pingOne));
     if (mounted) setState(() => _pinging = false);
   }
 
@@ -398,10 +459,21 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  List<Server> get _filtered {
-    final q = _search.trim().toLowerCase();
-    if (q.isEmpty) return _servers;
-    return _servers.where((s) => s.name.toLowerCase().contains(q)).toList();
+  /// Серверы одной подписки с учётом поиска.
+  List<Server> _visibleServers(String source) {
+    final servers = _lastGood[source] ?? const <Server>[];
+    final query = _search.trim().toLowerCase();
+    if (query.isEmpty) return servers;
+    return servers.where((s) => s.name.toLowerCase().contains(query)).toList();
+  }
+
+  /// Заголовок блока подписки: `Profile-Title` провайдера, иначе хост ссылки.
+  String _providerTitle(String source) {
+    final title = _titles[source]?.trim();
+    if (title != null && title.isNotEmpty) return title;
+    final uri = Uri.tryParse(source);
+    if (uri != null && uri.hasAuthority && uri.host.isNotEmpty) return uri.host;
+    return 'Импортированные серверы';
   }
 
   /// Имя без флага-эмодзи: флаг уже показан иконкой, а Windows эмодзи-флаги
@@ -440,10 +512,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             child: ListView(
                               padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
                               children: [
-                                if (_announce != null) ...[
-                                  _buildAnnounce(),
-                                  const SizedBox(height: 14),
-                                ],
                                 if (_notice != null) ...[
                                   _buildNotice(),
                                   const SizedBox(height: 14),
@@ -554,6 +622,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final windows = defaultTargetPlatform == TargetPlatform.windows;
     final config = tunnelConfig(server, windows: windows);
     final pretty = const JsonEncoder.withIndent('  ').convert(config);
+    // Ссылка для переноса сервера в другое приложение (у балансера её нет).
+    final link = serverLink(server);
     showDialog<void>(
       context: context,
       builder: (ctx) {
@@ -579,6 +649,14 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
           actions: [
+            if (link != null)
+              TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: link));
+                  Navigator.of(ctx).pop();
+                },
+                child: const Text('Копировать ссылку'),
+              ),
             TextButton(
               onPressed: () {
                 Clipboard.setData(ClipboardData(text: pretty));
@@ -594,52 +672,6 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       },
     );
-  }
-
-  Widget _buildAnnounce() {
-    return Card(
-      color: Palette.goldDim,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(3),
-        side: const BorderSide(color: Palette.borderGold),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Text(
-          _announce!,
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            fontSize: 14,
-            fontStyle: FontStyle.italic,
-            height: 1.45,
-          ),
-        ),
-      ),
-    );
-  }
-
-  String _resourcesLine() {
-    final memory = _settings.showMemory ? _formatBytes(_metrics?.memory) : null;
-    final battery = _settings.showBattery && _metrics?.batteryRate != null
-        ? '${_metrics!.batteryRate!.toStringAsFixed(1)} %/ч'
-        : null;
-    final parts = <String>[
-      if (memory != null) 'ОЗУ Xray $memory',
-      if (battery != null) 'Разряд ≈ $battery',
-    ];
-    return parts.isEmpty ? 'ОЗУ Xray — · Разряд ≈ — %/ч' : parts.join(' · ');
-  }
-
-  String _formatBytes(int? bytes) {
-    if (bytes == null) return '—';
-    if (bytes >= 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} ГБ';
-    }
-    if (bytes >= 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} МБ';
-    }
-    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} КБ';
-    return '$bytes Б';
   }
 
   String _formatSpeed(double? bps) {
@@ -729,8 +761,14 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 10),
             Row(
               children: [
-                if (selected != null && selected.country.isNotEmpty) ...[
-                  FlagIcon(country: selected.country, size: 24),
+                // Пустая рамка вместо флага сохраняет отступ для записей
+                // без флага (служебные сообщения, названия без эмодзи).
+                if (selected != null) ...[
+                  SizedBox(
+                    width: 24,
+                    height: 18,
+                    child: FlagIcon(country: selected.country, size: 24),
+                  ),
                   const SizedBox(width: 10),
                 ],
                 Expanded(
@@ -774,24 +812,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ),
+            if (_servers.any((s) => s.hasEndpoint)) ...[
+              const SizedBox(height: 10),
+              _autoRow(),
+            ],
             if (connected) ...[
               const SizedBox(height: 12),
               Text(
                 '↓ ${_formatSpeed(_metrics?.downloadBps)} · ↑ ${_formatSpeed(_metrics?.uploadBps)}',
                 textAlign: TextAlign.center,
                 style: monoStyle(context, size: 13.5, weight: FontWeight.w700),
-              ),
-            ],
-            if (connected &&
-                (_settings.showMemory || _settings.showBattery)) ...[
-              const SizedBox(height: 5),
-              Text(
-                _resourcesLine(),
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Palette.textMuted,
-                  fontSize: 12.5,
-                ),
               ),
             ],
             if (vpn.error != null) ...[
@@ -812,9 +842,12 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildServersSection() {
-    final filtered = _filtered;
     final muted =
         Theme.of(context).textTheme.bodySmall?.color ?? Palette.textMuted;
+    final searchActive = _search.trim().isNotEmpty;
+    final anyVisible = _settings.sources.any(
+      (source) => _visibleServers(source).isNotEmpty,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -884,12 +917,12 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         const SizedBox(height: 8),
-        if (_loading)
+        if (_loading && _servers.isEmpty)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 24),
             child: Center(child: CircularProgressIndicator()),
           )
-        else if (_servers.isEmpty)
+        else if (_settings.sources.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 40),
             child: Center(
@@ -907,26 +940,215 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: TextStyle(color: muted),
                     textAlign: TextAlign.center,
                   ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: _openAdd,
+                    icon: const Icon(Icons.add),
+                    label: const Text('Добавить подписку'),
+                  ),
                 ],
               ),
             ),
           )
         else ...[
-          if (filtered.isEmpty)
+          ..._settings.sources.map(_buildProviderBlock),
+          if (searchActive && !anyVisible && _servers.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
               child: Text('Ничего не найдено', style: TextStyle(color: muted)),
-            )
-          else
-            _settings.grouped ? _buildGrouped(filtered) : _buildFlat(filtered),
+            ),
         ],
       ],
     );
   }
 
+  /// Блок одной подписки: своя шапка (провайдер, объявление/ошибка), свои
+  /// кнопки пинга и обновления, свои серверы.
+  Widget _buildProviderBlock(String source) {
+    final servers = _lastGood[source] ?? const <Server>[];
+    final visible = _visibleServers(source);
+    final error = _sourceErrors[source];
+    final announce = _announces[source];
+    final refreshing = _refreshing.contains(source);
+    final open = !(_providerCollapsed[source] ?? false);
+    // При поиске блоки без совпадений не показываем.
+    if (_search.trim().isNotEmpty && visible.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final subtitle = (error ?? announce)?.trim();
+    return Padding(
+      key: ValueKey('provider:$source'),
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Card(
+            color: Palette.goldDim,
+            margin: EdgeInsets.zero,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(3),
+              side: const BorderSide(color: Palette.borderGold),
+            ),
+            child: ListTile(
+              contentPadding: const EdgeInsets.only(left: 12, right: 4),
+              leading: const Icon(Icons.cloud_outlined, color: Palette.rust),
+              title: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      _providerTitle(source),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: Palette.borderGold),
+                    ),
+                    child: Text(
+                      '${servers.length}',
+                      style: monoStyle(context, size: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+              subtitle: subtitle == null || subtitle.isEmpty
+                  ? null
+                  : Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.35,
+                        color: error != null ? Palette.danger : null,
+                      ),
+                    ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Пинг этой подписки',
+                    icon: const Icon(Icons.speed, size: 20),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 34,
+                      minHeight: 34,
+                    ),
+                    onPressed: servers.isEmpty
+                        ? null
+                        : () => _pingSource(source),
+                  ),
+                  if (refreshing)
+                    const Padding(
+                      padding: EdgeInsets.all(10),
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  else
+                    IconButton(
+                      tooltip: 'Обновить подписку',
+                      icon: const Icon(Icons.refresh, size: 20),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 34,
+                        minHeight: 34,
+                      ),
+                      onPressed: () => _refreshSource(source),
+                    ),
+                  IconButton(
+                    tooltip: open ? 'Свернуть подписку' : 'Развернуть подписку',
+                    icon: Icon(open ? Icons.expand_less : Icons.expand_more),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 34,
+                      minHeight: 34,
+                    ),
+                    onPressed: () =>
+                        setState(() => _providerCollapsed[source] = open),
+                  ),
+                ],
+              ),
+              onTap: () => setState(() => _providerCollapsed[source] = open),
+            ),
+          ),
+          if (open) _serverList(visible),
+        ],
+      ),
+    );
+  }
+
+  /// Серверы внутри блока: плоским списком или сгруппированными по странам.
+  Widget _serverList(List<Server> servers) {
+    if (servers.isEmpty) return const SizedBox.shrink();
+    if (!_settings.grouped) {
+      return Column(children: servers.map(_serverTile).toList());
+    }
+    final groups = <String, List<Server>>{};
+    for (final server in servers) {
+      groups
+          .putIfAbsent(server.country.isEmpty ? '—' : server.country, () => [])
+          .add(server);
+    }
+    final entries = groups.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    final children = <Widget>[];
+    for (final entry in entries) {
+      final open = !(_collapsed[entry.key] ?? false);
+      children.add(
+        InkWell(
+          onTap: () => setState(() => _collapsed[entry.key] = open),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 18,
+                  height: 13.5,
+                  child: FlagIcon(
+                    country: entry.key == '—' ? '' : entry.key,
+                    size: 18,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '${entry.key == '—' ? 'Без страны' : entry.key} · '
+                  '${entry.value.length}',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13,
+                  ),
+                ),
+                const Spacer(),
+                Icon(
+                  open ? Icons.expand_less : Icons.expand_more,
+                  size: 18,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      if (open) children.addAll(entry.value.map(_serverTile));
+    }
+    return Column(children: children);
+  }
+
   Widget _autoRow() {
     return Card(
       color: Palette.goldDim,
+      margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(3),
         side: const BorderSide(color: Palette.borderGold),
@@ -935,71 +1157,18 @@ class _HomeScreenState extends State<HomeScreen> {
         leading: const Icon(Icons.bolt, color: Palette.rust),
         title: const Text(
           'Автовыбор',
+          textAlign: TextAlign.center,
           style: TextStyle(fontWeight: FontWeight.w700),
         ),
         subtitle: const Text(
-          'Сервер с наименьшим пингом',
+          'Самый быстрый из всех подписок',
+          textAlign: TextAlign.center,
           style: TextStyle(fontStyle: FontStyle.italic, fontSize: 12.5),
         ),
         trailing: const Icon(Icons.chevron_right),
         onTap: _autoSelect,
       ),
     );
-  }
-
-  Widget _buildFlat(List<Server> servers) {
-    return Column(
-      children: [
-        _autoRow(),
-        const SizedBox(height: 8),
-        ...servers.map(_serverTile),
-      ],
-    );
-  }
-
-  Widget _buildGrouped(List<Server> servers) {
-    final groups = <String, List<Server>>{};
-    for (final s in servers) {
-      groups.putIfAbsent(s.country.isEmpty ? '—' : s.country, () => []).add(s);
-    }
-    final entries = groups.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-
-    final children = <Widget>[_autoRow(), const SizedBox(height: 8)];
-    for (final entry in entries) {
-      final open = !(_collapsed[entry.key] ?? false);
-      children.add(
-        Card(
-          color: Palette.goldDim,
-          margin: EdgeInsets.zero,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(3),
-            side: const BorderSide(color: Palette.borderGold),
-          ),
-          child: ListTile(
-            dense: true,
-            title: Row(
-              children: [
-                if (entry.key != '—') ...[
-                  FlagIcon(country: entry.key, size: 18),
-                  const SizedBox(width: 8),
-                ],
-                Text(
-                  '${entry.key == '—' ? 'Без страны' : entry.key} · ${entry.value.length}',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ],
-            ),
-            trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
-            onTap: () => setState(() => _collapsed[entry.key] = !open),
-          ),
-        ),
-      );
-      if (open) {
-        children.addAll(entry.value.map(_serverTile));
-      }
-    }
-    return Column(children: children);
   }
 
   Widget _serverTile(Server server) {
@@ -1023,9 +1192,11 @@ class _HomeScreenState extends State<HomeScreen> {
         child: ListTile(
           dense: true,
           contentPadding: const EdgeInsets.only(left: 12, right: 4),
-          leading: server.country.isNotEmpty
-              ? FlagIcon(country: server.country, size: 24)
-              : null,
+          leading: SizedBox(
+            width: 24,
+            height: 18,
+            child: FlagIcon(country: server.country, size: 24),
+          ),
           title: Text(
             _label(server),
             maxLines: 1,

@@ -50,6 +50,8 @@ app.*.map.json
 # Jkh: секреты и собранные артефакты
 /secrets/
 /dist/
+# Собранные Inno Setup установщики (сам скрипт installer/jkh.iss — в git)
+/installer/Output/
 /android/key.properties
 *.jks
 *.keystore

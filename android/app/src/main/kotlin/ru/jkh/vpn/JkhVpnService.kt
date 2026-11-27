@@ -4,29 +4,29 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.TrafficStats
 import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.util.Base64
+import android.os.Process
+import android.os.SystemClock
 import libXray.DialerController
 import libXray.LibXray
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ServerSocket
-import java.net.URL
-import java.util.UUID
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.regex.Pattern
 
@@ -38,6 +38,9 @@ class JkhVpnService : VpnService() {
         private const val DNS = "1.1.1.1"
         private const val NOTIFICATION_ID = 5401
 
+        /// Фирменный «ржавый» цвет иконки (Palette.rust из app_theme.dart).
+        private const val COLOR_RUST = 0xFF8B6F47.toInt()
+
         private val GEOIP = Pattern.compile("geoip:|(?:ext|ext-ip):geoip\\.dat:")
         private val GEOSITE = Pattern.compile("geosite:|(?:ext|ext-domain|ext-site):geosite\\.dat:")
 
@@ -48,9 +51,6 @@ class JkhVpnService : VpnService() {
         @Volatile private var lastError: String? = null
         @Volatile private var activeService: JkhVpnService? = null
         @Volatile private var protectorRegistered = false
-
-        @Volatile var memoryPort = 0
-        @Volatile var memoryPassword = ""
 
         private var pending: JSONObject? = null
         private var onConnect: ((Map<String, Any?>?, String?) -> Unit)? = null
@@ -69,30 +69,6 @@ class JkhVpnService : VpnService() {
             JSONObject(envelope).getJSONObject("data").getString("version")
         } catch (e: Exception) {
             null
-        }
-
-        fun memoryBytes(): Long? {            val port = memoryPort
-            val password = memoryPassword
-            if (port <= 0 || password.isEmpty() || state != "connected") return null
-            return try {
-                val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
-                val connection =
-                    URL("http://127.0.0.1/debug/vars").openConnection(proxy) as HttpURLConnection
-                connection.instanceFollowRedirects = false
-                connection.connectTimeout = 900
-                connection.readTimeout = 1200
-                val credentials = Base64.encodeToString(
-                    "jkh:$password".toByteArray(Charsets.UTF_8),
-                    Base64.NO_WRAP,
-                )
-                connection.setRequestProperty("Proxy-Authorization", "Basic $credentials")
-                val body = connection.inputStream.bufferedReader().use { it.readText() }
-                connection.disconnect()
-                val alloc = JSONObject(body).getJSONObject("memstats").getLong("Alloc")
-                if (alloc >= 0) alloc else null
-            } catch (e: Exception) {
-                null
-            }
         }
 
         @Synchronized
@@ -166,6 +142,14 @@ class JkhVpnService : VpnService() {
     private var coreRunning = false
     private var resolverRunning = false
 
+    // Уведомление в шторке: сервер, скорость, кнопка «Отключить».
+    private val notifier = Handler(Looper.getMainLooper())
+    private var ticking = false
+    private var noticeTitle: String? = null
+    private var speedAt = 0L
+    private var speedRx = 0L
+    private var speedTx = 0L
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
@@ -191,6 +175,10 @@ class JkhVpnService : VpnService() {
         try {
             if (options == null) throw IOException("Нет конфигурации VPN.")
             val config = options.getJSONObject("config")
+            noticeTitle = options.optString("name").ifEmpty { null }
+            // Сразу уходим во foreground: так система не убьёт службу во время
+            // старта Xray, а пользователь видит, что происходит.
+            startForegroundNotice("Подключение…")
             val connectivity = getSystemService(ConnectivityManager::class.java)
             val network: Network? = connectivity.activeNetwork
             val properties: LinkProperties? = network?.let { connectivity.getLinkProperties(it) }
@@ -244,16 +232,14 @@ class JkhVpnService : VpnService() {
                 env.put("xray.location.asset", geodata.absolutePath)
             }
             config.put("env", env)
-            try {
-                injectMemoryMetrics(config)
-            } catch (e: Exception) {
-                memoryPort = 0
-                memoryPassword = ""
-            }
             invoke("runXray", JSONObject().put("xrayJson", config.toString()))
             coreRunning = true
             activeName = options.getString("name")
             finishStart(null)
+            // Обновляем текст сразу (не ждём тик) и запускаем показ скорости.
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(null))
+            startTicker()
         } catch (e: Exception) {
             cleanup()
             finishStart(e.message ?: "Не удалось запустить Xray на Android.")
@@ -281,46 +267,6 @@ class JkhVpnService : VpnService() {
         if (!partial.renameTo(target)) throw IOException("Не удалось сохранить базу маршрутизации Xray.")
     }
 
-    private fun injectMemoryMetrics(config: JSONObject) {
-        val tag = "jkh-core-memory"
-        val metricsTag = "jkh-local-metrics"
-        val socket = ServerSocket()
-        socket.bind(InetSocketAddress("127.0.0.1", 0))
-        val port = socket.localPort
-        socket.close()
-        val password = UUID.randomUUID().toString()
-        memoryPort = port
-        memoryPassword = password
-
-        config.getJSONArray("inbounds").put(
-            JSONObject()
-                .put("tag", tag)
-                .put("listen", "127.0.0.1")
-                .put("port", port)
-                .put("protocol", "http")
-                .put("settings", JSONObject().put("accounts", JSONArray()
-                    .put(JSONObject().put("user", "jkh").put("pass", password)))),
-        )
-        config.put("metrics", JSONObject().put("tag", metricsTag))
-
-        var routing = config.optJSONObject("routing")
-        if (routing == null) {
-            routing = JSONObject()
-            config.put("routing", routing)
-        }
-        val existing = routing.optJSONArray("rules")
-        val rules = JSONArray().put(
-            JSONObject()
-                .put("type", "field")
-                .put("inboundTag", JSONArray().put(tag))
-                .put("outboundTag", metricsTag),
-        )
-        if (existing != null) {
-            for (i in 0 until existing.length()) rules.put(existing.get(i))
-        }
-        routing.put("rules", rules)
-    }
-
     private fun invoke(method: String, payload: JSONObject?) {
         val request = JSONObject().put("apiVersion", 3).put("method", method)
         if (payload != null) request.put("payload", payload)
@@ -329,6 +275,10 @@ class JkhVpnService : VpnService() {
     }
 
     private fun cleanup() {
+        stopTicker()
+        noticeTitle = null
+        // Убираем уведомление из шторки вместе с остановкой службы.
+        try { stopForeground(Service.STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
         if (coreRunning) {
             try { invoke("stopXray", null) } catch (e: Exception) { }
             coreRunning = false
@@ -340,8 +290,6 @@ class JkhVpnService : VpnService() {
         try { tun?.close() } catch (e: Exception) { }
         tun = null
         if (activeService === this) activeService = null
-        memoryPort = 0
-        memoryPassword = ""
     }
 
     private fun shutdown(error: String?) {
@@ -350,10 +298,50 @@ class JkhVpnService : VpnService() {
         stopSelf()
     }
 
-    private fun notification(description: String?): Notification {
+    /// Показывает службу в шторке (иначе Android может убить её в любой момент
+    /// и пользователь не видит ни иконки, ни кнопки «Отключить»).
+    private fun startForegroundNotice(connectingText: String?) {
+        val notification = buildNotification(connectingText)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startTicker() {
+        speedAt = 0
+        ticking = true
+        notifier.removeCallbacks(tick)
+        notifier.post(tick)
+    }
+
+    private fun stopTicker() {
+        ticking = false
+        notifier.removeCallbacks(tick)
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!ticking) return
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(null))
+            notifier.postDelayed(this, 2000)
+        }
+    }
+
+    private fun buildNotification(connectingText: String?): Notification {
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(
-                NotificationChannel("jkh-vpn", "VPN Jkh", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel("jkh-vpn", "VPN Jkh", NotificationManager.IMPORTANCE_LOW)
+                    .apply {
+                        description = "Состояние подключения VPN"
+                        setShowBadge(false)
+                    },
             )
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -363,14 +351,53 @@ class JkhVpnService : VpnService() {
             this, 1, Intent(this, JkhVpnService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return Notification.Builder(this, "jkh-vpn")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("Jkh")
-            .setContentText(description ?: "VPN")
+        val text = when {
+            connectingText != null -> connectingText
+            state == "connected" -> speedLine()
+            else -> "Подключение…"
+        }
+        val builder = Notification.Builder(this, "jkh-vpn")
+            .setSmallIcon(R.drawable.ic_stat_jkh)
+            .setContentTitle(noticeTitle ?: "Jkh VPN")
+            .setContentText(text)
+            .setSubText("Jkh VPN")
             .setContentIntent(open)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setColor(COLOR_RUST)
             .addAction(Notification.Action.Builder(null, "Отключить", stop).build())
-            .build()
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
+    }
+
+    /// Скорость по счётчикам трафика процесса: Xray работает в нём же.
+    private fun speedLine(): String {
+        val uid = Process.myUid()
+        val rx = TrafficStats.getUidRxBytes(uid)
+        val tx = TrafficStats.getUidTxBytes(uid)
+        if (rx < 0 || tx < 0) return ""
+        val now = SystemClock.elapsedRealtime()
+        var down = 0.0
+        var up = 0.0
+        if (speedAt > 0 && now > speedAt && rx >= speedRx && tx >= speedTx) {
+            val seconds = (now - speedAt) / 1000.0
+            down = (rx - speedRx) / seconds
+            up = (tx - speedTx) / seconds
+        }
+        speedAt = now
+        speedRx = rx
+        speedTx = tx
+        return "↓ ${formatSpeed(down)} · ↑ ${formatSpeed(up)}"
+    }
+
+    private fun formatSpeed(bps: Double): String = when {
+        bps >= 1024 * 1024 -> String.format(Locale.ROOT, "%.1f МБ/с", bps / (1024 * 1024))
+        bps >= 1024 -> "${Math.round(bps / 1024)} КБ/с"
+        else -> "${Math.round(bps)} Б/с"
     }
 
     override fun onRevoke() {

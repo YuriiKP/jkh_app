@@ -51,8 +51,10 @@ android {
 
     packaging {
         jniLibs {
-            // Сжатые .so уменьшают размер APK (распаковываются при установке).
-            useLegacyPackaging = true
+            // .so остаются несжатыми прямо в APK: при установке Android их не
+            // распаковывает в /data/app, а мапит из APK. APK чуть больше,
+            // зато занятое место на устройстве — примерно равно размеру APK.
+            useLegacyPackaging = false
             // Только arm64-v8a: x86_64/armeabi-v7a нужны лишь эмуляторам и старым
             // устройствам, а заметно увеличивают APK.
             excludes += listOf("lib/armeabi-v7a/**", "lib/x86_64/**")

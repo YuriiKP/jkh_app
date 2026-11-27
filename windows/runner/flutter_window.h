@@ -17,6 +17,9 @@ class FlutterWindow : public Win32Window {
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
+  // Сообщение от второго экземпляра: показать окно из трея.
+  static constexpr UINT kShowWindowMessage = WM_APP + 2;
+
  protected:
   // Win32Window:
   bool OnCreate() override;

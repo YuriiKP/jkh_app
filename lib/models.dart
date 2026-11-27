@@ -93,38 +93,18 @@ class Server {
   }
 }
 
-/// Метрики во время VPN-сеанса: память Xray, разряд батареи и скорость.
+/// Метрики во время VPN-сеанса: скорость.
 class VpnMetrics {
-  /// Используемая память ядра (байты), `null` — недоступно.
-  final int? memory;
-
-  /// Работает ли устройство от батареи.
-  final bool onBattery;
-
-  /// Расчётный разряд в %/час, `null` — ещё недостаточно данных.
-  final double? batteryRate;
-
   /// Скорость загрузки (байт/с).
   final double? downloadBps;
 
   /// Скорость отдачи (байт/с).
   final double? uploadBps;
 
-  const VpnMetrics({
-    this.memory,
-    this.onBattery = false,
-    this.batteryRate,
-    this.downloadBps,
-    this.uploadBps,
-  });
+  const VpnMetrics({this.downloadBps, this.uploadBps});
 
   factory VpnMetrics.fromMap(Map<Object?, Object?> map) {
     return VpnMetrics(
-      memory: map['memory'] is num ? (map['memory'] as num).toInt() : null,
-      onBattery: map['onBattery'] == true,
-      batteryRate: map['batteryRate'] is num
-          ? (map['batteryRate'] as num).toDouble()
-          : null,
       downloadBps: map['downloadBps'] is num
           ? (map['downloadBps'] as num).toDouble()
           : null,

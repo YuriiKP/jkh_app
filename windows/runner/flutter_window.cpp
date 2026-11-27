@@ -146,6 +146,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         return 0;
       }
       break;
+    case kShowWindowMessage:
+      // Второй экземпляр попросил показать окно.
+      RestoreFromTray();
+      return 0;
     case kTrayMessage:
       switch (LOWORD(lparam)) {
         case WM_LBUTTONUP:

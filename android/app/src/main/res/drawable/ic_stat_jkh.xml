@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Иконка для строки состояния и шторки: монохромный щит (система красит сама). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,2 L20,5 L20,11 C20,16.2 16.6,20.6 12,22 C7.4,20.6 4,16.2 4,11 L4,5 Z M12,4.4 L6,6.7 L6,11 C6,14.9 8.5,18.2 12,19.7 C15.5,18.2 18,14.9 18,11 L18,6.7 Z" />
+</vector>

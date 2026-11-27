@@ -95,7 +95,6 @@ try {
   Future<VpnStatus> status() async => _status;
 
   Future<VpnMetrics> metrics() async {
-    int? memory;
     double? downloadBps;
     double? uploadBps;
     if (_status.state == VpnState.connected) {
@@ -104,22 +103,17 @@ try {
           '-NoProfile',
           '-Command',
           r'''
-$mem = 0
-$p = Get-Process xray -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($p) { $mem = $p.WorkingSet64 }
 $rx = -1
 $tx = -1
 $ad = Get-NetAdapter | Where-Object { $_.InterfaceDescription -like '*Wintun*' -or $_.Name -like '*Jkh*' } | Select-Object -First 1
 if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes; $tx = $s.SentBytes }
-"$mem $rx $tx"
+"$rx $tx"
 ''',
         ]);
         final parts = '${result.stdout}'.trim().split(RegExp(r'\s+'));
-        if (parts.length >= 3) {
-          final mem = int.tryParse(parts[0]);
-          if (mem != null && mem > 0) memory = mem;
-          final rx = int.tryParse(parts[1]);
-          final tx = int.tryParse(parts[2]);
+        if (parts.length >= 2) {
+          final rx = int.tryParse(parts[0]);
+          final tx = int.tryParse(parts[1]);
           if (rx != null && tx != null && rx >= 0 && tx >= 0) {
             final now = DateTime.now().millisecondsSinceEpoch;
             if (_lastNetAt > 0 &&
@@ -139,11 +133,7 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
     } else {
       _lastNetAt = 0;
     }
-    return VpnMetrics(
-      memory: memory,
-      downloadBps: downloadBps,
-      uploadBps: uploadBps,
-    );
+    return VpnMetrics(downloadBps: downloadBps, uploadBps: uploadBps);
   }
 
   Future<String?> coreVersion() async {

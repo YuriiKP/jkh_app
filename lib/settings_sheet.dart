@@ -108,18 +108,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Показывать ОЗУ Xray'),
-                value: _s.showMemory,
-                onChanged: (v) => _apply(_s.copyWith(showMemory: v)),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Показывать разряд батареи'),
-                value: _s.showBattery,
-                onChanged: (v) => _apply(_s.copyWith(showBattery: v)),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
                 title: const Text('Kill switch'),
                 subtitle: const Text('Блокировать интернет при обрыве VPN'),
                 value: _s.killSwitch,

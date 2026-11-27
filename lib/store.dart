@@ -11,8 +11,6 @@ class AppSettings {
   final bool automatic;
   final int subscriptionRefreshMinutes;
   final bool darkTheme;
-  final bool showMemory;
-  final bool showBattery;
   final bool killSwitch;
 
   const AppSettings({
@@ -21,8 +19,6 @@ class AppSettings {
     this.automatic = true,
     this.subscriptionRefreshMinutes = 60,
     this.darkTheme = true,
-    this.showMemory = true,
-    this.showBattery = true,
     this.killSwitch = false,
   });
 
@@ -32,8 +28,6 @@ class AppSettings {
     bool? automatic,
     int? subscriptionRefreshMinutes,
     bool? darkTheme,
-    bool? showMemory,
-    bool? showBattery,
     bool? killSwitch,
   }) {
     return AppSettings(
@@ -43,8 +37,6 @@ class AppSettings {
       subscriptionRefreshMinutes:
           subscriptionRefreshMinutes ?? this.subscriptionRefreshMinutes,
       darkTheme: darkTheme ?? this.darkTheme,
-      showMemory: showMemory ?? this.showMemory,
-      showBattery: showBattery ?? this.showBattery,
       killSwitch: killSwitch ?? this.killSwitch,
     );
   }
@@ -56,8 +48,6 @@ class SettingsStore {
   static const _kAutomatic = 'automatic';
   static const _kRefresh = 'subscriptionRefreshMinutes';
   static const _kTheme = 'darkTheme';
-  static const _kMemory = 'showMemory';
-  static const _kBattery = 'showBattery';
   static const _kKillSwitch = 'killSwitch';
   static const _kDeviceId = 'deviceId';
 
@@ -69,8 +59,6 @@ class SettingsStore {
       automatic: prefs.getBool(_kAutomatic) ?? true,
       subscriptionRefreshMinutes: prefs.getInt(_kRefresh) ?? 60,
       darkTheme: prefs.getBool(_kTheme) ?? true,
-      showMemory: prefs.getBool(_kMemory) ?? true,
-      showBattery: prefs.getBool(_kBattery) ?? true,
       killSwitch: prefs.getBool(_kKillSwitch) ?? false,
     );
   }
@@ -82,8 +70,6 @@ class SettingsStore {
     await prefs.setBool(_kAutomatic, s.automatic);
     await prefs.setInt(_kRefresh, s.subscriptionRefreshMinutes);
     await prefs.setBool(_kTheme, s.darkTheme);
-    await prefs.setBool(_kMemory, s.showMemory);
-    await prefs.setBool(_kBattery, s.showBattery);
     await prefs.setBool(_kKillSwitch, s.killSwitch);
   }
 

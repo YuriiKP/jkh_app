@@ -1,4 +1,4 @@
-﻿; Inno Setup script для Jkh (Windows x64).
+; Inno Setup script для Jkh (Windows x64).
 ; Собрать: ISCC.exe installer\jkh.iss   (или scripts\build-windows-release.ps1)
 ; Результат: installer\Output\Jkh-<version>-Setup.exe
 ;
@@ -51,4 +51,7 @@ Root: HKCR; Subkey: "jkh\DefaultIcon"; ValueType: string; ValueName: ""; ValueDa
 Root: HKCR; Subkey: "jkh\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName}"; Flags: nowait postinstall skipifsilent
+; postinstall по умолчанию запускает программу с правами исходного (неэлевированного)
+; пользователя, а jkh_app.exe требует администратора -> CreateProcess 740 (требуется
+; повышение). runascurrentuser оставляет права установщика, shellexec дал бы UAC-запрос.
+Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName}"; Flags: nowait postinstall skipifsilent runascurrentuser

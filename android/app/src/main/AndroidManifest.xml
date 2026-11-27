@@ -2,6 +2,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Постоянное уведомление с состоянием VPN (шторка, кнопка «Отключить»). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="Jkh"
@@ -41,14 +45,20 @@
             </intent-filter>
         </activity>
 
-        <!-- VPN-служба: нативная часть туннеля (VpnService). -->
+        <!-- VPN-служба: нативная часть туннеля (VpnService).
+             specialUse — единственный тип foreground-службы, доступный
+             обычному (не системному) VPN-приложению на Android 14+. -->
         <service
             android:name=".JkhVpnService"
             android:exported="false"
+            android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
                 <action android:name="android.net.VpnService"/>
             </intent-filter>
+            <meta-data
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="vpn" />
         </service>
 
         <!-- Отдаёт скачанный APK системному установщику. -->

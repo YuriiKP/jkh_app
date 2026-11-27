@@ -52,6 +52,9 @@ class Win32Window {
   // If true, closing this window will quit the application.
   void SetQuitOnClose(bool quit_on_close);
 
+  // Имя класса окна: по нему второй экземпляр находит уже запущенное окно.
+  static const wchar_t* GetWindowClassName();
+
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
