@@ -1,0 +1,1088 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:app_links/app_links.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:http/http.dart' as http;
+
+import 'add_subscription.dart';
+import 'app_theme.dart';
+import 'config.dart';
+import 'flag_icon.dart';
+import 'models.dart';
+import 'paper.dart';
+import 'parser.dart';
+import 'ping.dart';
+import 'settings_sheet.dart';
+import 'store.dart';
+import 'vpn_config.dart';
+import 'vpn_service.dart';
+
+final RegExp _directLink = RegExp(
+  r'^(vless|vmess|trojan|ss|hysteria2|hy2)://',
+  caseSensitive: false,
+);
+
+class _SubscriptionResult {
+  final List<Server> servers;
+  final String? announce;
+  const _SubscriptionResult(this.servers, {this.announce});
+}
+
+/// Декодирует значение заголовка вроде `Announce: base64:...`.
+String? _decodeHeaderValue(String? value) {
+  if (value == null || value.trim().isEmpty) return null;
+  final trimmed = value.trim();
+  if (trimmed.startsWith('base64:')) {
+    try {
+      return utf8.decode(base64Decode(trimmed.substring(7))).trim();
+    } catch (_) {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
+/// Причина отказа подписки. Pasarguard кладёт её в `detail` JSON-ответа, и
+/// без этого текста пользователь видит только «часть подписок».
+String subscriptionFailure(int status, String body) {
+  var detail = '';
+  try {
+    final value = jsonDecode(body);
+    if (value is Map) detail = '${value['detail'] ?? value['message'] ?? ''}';
+  } catch (_) {
+    // Тело не JSON — остаётся только код ответа.
+  }
+  detail = detail.trim();
+  if (detail.toLowerCase().contains('device limit')) {
+    return 'провайдер считает это устройство лишним (Device limit reached) — '
+        'отвяжите старое устройство в панели провайдера';
+  }
+  return detail.isEmpty ? 'HTTP $status' : 'HTTP $status · $detail';
+}
+
+/// Какой сервер считать выбранным после обновления списка.
+///
+/// 1. Если сервер ещё есть в подписке — берём его свежий экземпляр (иначе
+///    подсветка выбранной строки терялась после каждого обновления).
+/// 2. Если сервера больше нет, но туннель поднят — оставляем прежний: иначе
+///    кнопка «Отключиться» станет недоступной.
+/// 3. Иначе — первая строка с настоящим адресом.
+Server? nextSelection(
+  List<Server> servers,
+  Server? current, {
+  required bool connected,
+}) {
+  if (current != null) {
+    for (final server in servers) {
+      if (server.key == current.key) return server;
+    }
+    if (connected) return current;
+  } else if (connected) {
+    return null;
+  }
+  return firstEndpoint(servers);
+}
+
+/// Первая строка с настоящим адресом (заглушки провайдера не выбираем).
+Server? firstEndpoint(List<Server> servers) {
+  for (final server in servers) {
+    if (server.hasEndpoint) return server;
+  }
+  return null;
+}
+
+class HomeScreen extends StatefulWidget {
+  final ValueChanged<bool>? onThemeChanged;
+  const HomeScreen({super.key, this.onThemeChanged});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final _store = SettingsStore();
+  final _vpn = VpnController();
+
+  AppSettings _settings = const AppSettings();
+  List<Server> _servers = [];
+
+  /// Последний успешный список по каждой подписке. Если обновление не удалось,
+  /// старые серверы остаются в списке — иначе подключённым нечем отключиться.
+  final Map<String, List<Server>> _lastGood = {};
+  String _search = '';
+  final Map<String, bool> _collapsed = {};
+  Server? _selected;
+  bool _loading = true;
+  String? _notice;
+  String? _announce;
+  String _coreVersion = '—';
+  bool _pinging = false;
+
+  AppLinks? _appLinks;
+  StreamSubscription<Uri>? _linkSub;
+  Timer? _statusTimer;
+  Timer? _metricsTimer;
+  Timer? _refreshTimer;
+  VpnMetrics? _metrics;
+
+  @override
+  void initState() {
+    super.initState();
+    _vpn.addListener(_onVpn);
+    _init();
+    _initLinks();
+    _statusTimer = Timer.periodic(
+      const Duration(milliseconds: 1100),
+      (_) => _vpn.refreshStatus(),
+    );
+    _metricsTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _refreshMetrics(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _statusTimer?.cancel();
+    _metricsTimer?.cancel();
+    _refreshTimer?.cancel();
+    _linkSub?.cancel();
+    _vpn.removeListener(_onVpn);
+    _vpn.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refreshMetrics() async {
+    if (!_vpn.connected) {
+      if (_metrics != null && mounted) setState(() => _metrics = null);
+      return;
+    }
+    final metrics = await _vpn.metrics();
+    if (mounted) setState(() => _metrics = metrics);
+  }
+
+  Future<void> _initLinks() async {
+    try {
+      _appLinks = AppLinks();
+      _linkSub = _appLinks!.uriLinkStream.listen(_handleLink, onError: (_) {});
+      final initial = await _appLinks!.getInitialLink();
+      if (initial != null) _handleLink(initial);
+    } catch (_) {
+      // На платформах без app_links диплинки просто недоступны.
+    }
+  }
+
+  void _handleLink(Uri uri) {
+    final payload = importPayload(uri.toString());
+    if (payload != null) _addSource(payload);
+  }
+
+  void _onVpn() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _init() async {
+    final settings = await _store.load();
+    setState(() => _settings = settings);
+    widget.onThemeChanged?.call(settings.darkTheme);
+    _loadCoreVersion();
+    _scheduleRefresh();
+    await _refresh();
+  }
+
+  void _scheduleRefresh() {
+    _refreshTimer?.cancel();
+    final minutes = _settings.subscriptionRefreshMinutes;
+    if (minutes <= 0) return;
+    _refreshTimer = Timer.periodic(
+      Duration(minutes: minutes),
+      (_) => _refresh(),
+    );
+  }
+
+  Future<void> _loadCoreVersion() async {
+    final version = await _vpn.coreVersion();
+    if (mounted && version != null && version.isNotEmpty) {
+      setState(() => _coreVersion = version);
+    }
+  }
+
+  Future<void> _refresh() async {
+    setState(() {
+      _loading = true;
+      _notice = null;
+    });
+    final failures = <String>[];
+    String? announce;
+    // Кэш удалённых подписок больше не нужен.
+    _lastGood.removeWhere((source, _) => !_settings.sources.contains(source));
+    for (final source in _settings.sources) {
+      try {
+        final result = await _fetchSource(source);
+        _lastGood[source] = result.servers;
+        announce ??= result.announce;
+      } catch (e) {
+        // Список этой подписки не трогаем: показываем последний удачный.
+        failures.add(e.toString().replaceFirst('Exception: ', ''));
+      }
+    }
+    final all = [for (final source in _settings.sources) ...?_lastGood[source]];
+    setState(() {
+      _servers = all;
+      _selected = nextSelection(all, _selected, connected: _vpn.connected);
+      _announce = announce;
+      _loading = false;
+      _notice = failures.isEmpty
+          ? null
+          : 'Не удалось обновить '
+                '${failures.length == 1 ? 'подписку' : 'часть подписок'}: '
+                '${failures.first}';
+    });
+  }
+
+  Future<_SubscriptionResult> _fetchSource(String source) async {
+    if (_directLink.hasMatch(source)) {
+      return _SubscriptionResult(parseSubscription(source));
+    }
+    if (!source.startsWith('http://') && !source.startsWith('https://')) {
+      // Импортированный из файла/буфера сырой конфиг.
+      return _SubscriptionResult(parseSubscription(source));
+    }
+    final uri = Uri.parse(source);
+    final origin =
+        '${uri.scheme}://${uri.host}'
+        '${uri.hasPort ? ':${uri.port}' : ''}';
+    final hwid = await _store.providerId(origin);
+    // Просим полный Xray JSON: в нём есть «Автовыбор», торрент-профиль и описание.
+    final request = uri.query.contains('format=')
+        ? uri
+        : uri.replace(
+            query: uri.query.isEmpty
+                ? 'format=xray-json'
+                : '${uri.query}&format=xray-json',
+          );
+    final response = await http
+        .get(
+          request,
+          headers: {
+            // Happ держим для сторонних провайдеров: с ним отдаётся Xray JSON.
+            'User-Agent': userAgent(),
+            'Accept': 'application/json',
+            'X-HWID': hwid,
+          },
+        )
+        .timeout(const Duration(seconds: 25));
+    if (response.statusCode != 200) {
+      throw Exception(
+        subscriptionFailure(
+          response.statusCode,
+          utf8.decode(response.bodyBytes, allowMalformed: true),
+        ),
+      );
+    }
+    return _SubscriptionResult(
+      parseSubscription(utf8.decode(response.bodyBytes)),
+      announce: _decodeHeaderValue(response.headers['announce']),
+    );
+  }
+
+  Future<void> _toggleVpn() async {
+    if (_vpn.busy) return;
+    if (_vpn.connected) {
+      await _vpn.disconnect();
+      return;
+    }
+    final server = _selected;
+    if (server == null) {
+      setState(() => _notice = 'Сначала выберите сервер.');
+      return;
+    }
+    setState(() => _notice = null);
+    await _vpn.connect(server, killSwitch: _settings.killSwitch);
+  }
+
+  Future<void> _openAdd() async {
+    final source = await showAddSubscription(context);
+    if (source == null || source.isEmpty) return;
+    await _addSource(source);
+  }
+
+  Future<void> _addSource(String source) async {
+    if (source.isEmpty || _settings.sources.contains(source)) return;
+    final next = _settings.copyWith(sources: [..._settings.sources, source]);
+    setState(() => _settings = next);
+    await _store.save(next);
+    await _refresh();
+  }
+
+  Future<void> _openSettings() async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => SettingsSheet(
+        settings: _settings,
+        coreVersion: _coreVersion,
+        onChanged: (next) {
+          final reschedule =
+              next.subscriptionRefreshMinutes !=
+              _settings.subscriptionRefreshMinutes;
+          final themeChanged = next.darkTheme != _settings.darkTheme;
+          setState(() => _settings = next);
+          _store.save(next);
+          // Перестраивать MaterialApp на каждый переключатель незачем.
+          if (themeChanged) widget.onThemeChanged?.call(next.darkTheme);
+          if (reschedule) _scheduleRefresh();
+        },
+        onRemoveSource: (source) async {
+          final confirm = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              backgroundColor: cardColor(ctx),
+              title: const Text('Удалить источник?'),
+              content: Text(source, overflow: TextOverflow.ellipsis),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('Отмена'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('Удалить'),
+                ),
+              ],
+            ),
+          );
+          if (confirm != true) return false;
+          final next = _settings.copyWith(
+            sources: _settings.sources.where((s) => s != source).toList(),
+          );
+          setState(() => _settings = next);
+          await _store.save(next);
+          await _refresh();
+          return true;
+        },
+      ),
+    );
+  }
+
+  Future<void> _pingOne(Server server) async {
+    final ms = await pingServer(server);
+    if (!mounted) return;
+    setState(() => server.pingMs = ms);
+  }
+
+  Future<void> _pingAll() async {
+    if (_pinging) return;
+    setState(() => _pinging = true);
+    await Future.wait(_servers.map(_pingOne));
+    if (mounted) setState(() => _pinging = false);
+  }
+
+  Future<void> _autoSelect() async {
+    final candidates = _servers.where((s) => s.hasEndpoint).toList();
+    if (candidates.isEmpty) return;
+    final best = [...candidates]
+      ..sort((a, b) => (a.pingMs ?? 1 << 30).compareTo(b.pingMs ?? 1 << 30));
+    setState(() => _selected = best.first);
+    await _vpn.switchTo(best.first, killSwitch: _settings.killSwitch);
+  }
+
+  /// Выбор сервера в списке. Если VPN уже подключён — переподключаемся на него.
+  Future<void> _selectServer(Server server) async {
+    if (_vpn.busy || _selected == server) return;
+    setState(() => _selected = server);
+    if (_vpn.connected) {
+      await _vpn.switchTo(server, killSwitch: _settings.killSwitch);
+    }
+  }
+
+  List<Server> get _filtered {
+    final q = _search.trim().toLowerCase();
+    if (q.isEmpty) return _servers;
+    return _servers.where((s) => s.name.toLowerCase().contains(q)).toList();
+  }
+
+  /// Имя без флага-эмодзи: флаг уже показан иконкой, а Windows эмодзи-флаги
+  /// не рисует.
+  String _label(Server server) {
+    final flag = flagEmoji(server.country);
+    if (flag.isEmpty) return server.name;
+    return server.name.replaceFirst(flag, '').trim();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: PaperBackdrop(
+        child: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final width = constraints.maxWidth > 840
+                  ? 780.0
+                  : constraints.maxWidth - 5;
+              return Center(
+                child: SizedBox(
+                  width: width,
+                  height: constraints.maxHeight,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(0, 2, 0, 0),
+                    child: PaperSheet(
+                      child: Column(
+                        children: [
+                          _buildTopBar(),
+                          const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 20),
+                            child: PaperDivider(),
+                          ),
+                          Expanded(
+                            child: ListView(
+                              padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                              children: [
+                                if (_announce != null) ...[
+                                  _buildAnnounce(),
+                                  const SizedBox(height: 14),
+                                ],
+                                if (_notice != null) ...[
+                                  _buildNotice(),
+                                  const SizedBox(height: 14),
+                                ],
+                                _buildConnectionCard(),
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 20),
+                                  child: PaperDivider(),
+                                ),
+                                _buildServersSection(),
+                              ],
+                            ),
+                          ),
+                          _buildFooter(),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 10, 6),
+      child: Row(
+        children: [
+          const WaxSeal(),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  kBrandName,
+                  style: const TextStyle(
+                    fontFamily: kScript,
+                    fontSize: 31,
+                    height: 0.98,
+                    fontWeight: FontWeight.w700,
+                    color: Palette.ink,
+                  ),
+                ),
+                Text(
+                  kBrandTagline.toUpperCase(),
+                  style: const TextStyle(
+                    fontSize: 10,
+                    letterSpacing: 1.5,
+                    fontWeight: FontWeight.w700,
+                    color: Palette.textMuted,
+                  ),
+                ),
+                const SizedBox(height: 7),
+                Container(
+                  width: 58,
+                  height: 2,
+                  decoration: const BoxDecoration(gradient: Palette.tricolor),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Настройки',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: _openSettings,
+          ),
+          IconButton(
+            tooltip: 'Добавить подписку',
+            icon: const Icon(Icons.add),
+            onPressed: _openAdd,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNotice() {
+    return Card(
+      color: Palette.goldDim,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(3),
+        side: const BorderSide(color: Palette.borderGold),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          children: [
+            const Icon(Icons.info_outline, size: 18, color: Palette.rust),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                _notice!,
+                style: const TextStyle(fontSize: 14, color: Palette.ink),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showConfig(Server server) {
+    final windows = defaultTargetPlatform == TargetPlatform.windows;
+    final config = tunnelConfig(server, windows: windows);
+    final pretty = const JsonEncoder.withIndent('  ').convert(config);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final size = MediaQuery.of(ctx).size;
+        return AlertDialog(
+          backgroundColor: cardColor(ctx),
+          title: Text(server.name, overflow: TextOverflow.ellipsis),
+          content: SizedBox(
+            width: size.width * 0.9 > 640 ? 640 : size.width * 0.9,
+            height: size.height * 0.65,
+            child: SingleChildScrollView(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SelectableText(
+                  pretty,
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    height: 1.35,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: pretty));
+                Navigator.of(ctx).pop();
+              },
+              child: const Text('Копировать'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Закрыть'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildAnnounce() {
+    return Card(
+      color: Palette.goldDim,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(3),
+        side: const BorderSide(color: Palette.borderGold),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Text(
+          _announce!,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 14,
+            fontStyle: FontStyle.italic,
+            height: 1.45,
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _resourcesLine() {
+    final memory = _settings.showMemory ? _formatBytes(_metrics?.memory) : null;
+    final battery = _settings.showBattery && _metrics?.batteryRate != null
+        ? '${_metrics!.batteryRate!.toStringAsFixed(1)} %/ч'
+        : null;
+    final parts = <String>[
+      if (memory != null) 'ОЗУ Xray $memory',
+      if (battery != null) 'Разряд ≈ $battery',
+    ];
+    return parts.isEmpty ? 'ОЗУ Xray — · Разряд ≈ — %/ч' : parts.join(' · ');
+  }
+
+  String _formatBytes(int? bytes) {
+    if (bytes == null) return '—';
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} ГБ';
+    }
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} МБ';
+    }
+    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} КБ';
+    return '$bytes Б';
+  }
+
+  String _formatSpeed(double? bps) {
+    final value = bps ?? 0;
+    if (value <= 0) return '0 Мбит/с';
+    final mbps = value * 8 / 1e6;
+    if (mbps >= 1) return '${mbps.toStringAsFixed(1)} Мбит/с';
+    final kbps = value * 8 / 1e3;
+    return '${kbps.toStringAsFixed(0)} Кбит/с';
+  }
+
+  Widget _buildConnectionCard() {
+    final vpn = _vpn.status;
+    final selected = _selected;
+    final connected = vpn.state == VpnState.connected;
+
+    final stateText = switch (vpn.state) {
+      VpnState.connected => 'VPN подключён',
+      VpnState.connecting => 'Подключение…',
+      VpnState.disconnecting => 'Отключение…',
+      VpnState.error => vpn.error ?? 'Ошибка',
+      VpnState.unsupported => 'VPN не поддерживается',
+      _ => 'VPN выключен',
+    };
+    final accent = switch (vpn.state) {
+      VpnState.connected => Palette.active,
+      VpnState.connecting || VpnState.disconnecting => Palette.goldDark,
+      VpnState.error => Palette.danger,
+      _ => Palette.textMuted,
+    };
+
+    return Card(
+      color: paperWash(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(3),
+        side: BorderSide(
+          color: connected ? Palette.borderGold : Palette.borderCard,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: accent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    stateText.toUpperCase(),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.4,
+                      color: accent,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: selected == null ? null : () => _pingOne(selected),
+                  icon: const Icon(Icons.refresh, size: 15),
+                  label: Text(
+                    selected?.pingMs != null
+                        ? '${selected!.pingMs} мс'
+                        : 'Пинг',
+                    style: monoStyle(context, size: 12),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                if (selected != null && selected.country.isNotEmpty) ...[
+                  FlagIcon(country: selected.country, size: 24),
+                  const SizedBox(width: 10),
+                ],
+                Expanded(
+                  child: Text(
+                    selected == null ? 'Выберите сервер' : _label(selected),
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Divider(height: 1, color: Palette.borderCard),
+            const SizedBox(height: 14),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 17),
+                backgroundColor: connected ? Palette.ink : Palette.rust,
+                foregroundColor: Palette.cream,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(3),
+                  side: const BorderSide(color: Palette.goldDark),
+                ),
+              ),
+              // Отключение не зависит от выбранного сервера: если туннель
+              // поднят, кнопка должна работать всегда.
+              onPressed: connected || selected != null ? _toggleVpn : null,
+              icon: Icon(
+                connected ? Icons.power_settings_new : Icons.power,
+                size: 18,
+              ),
+              label: Text(
+                connected ? 'ОТКЛЮЧИТЬСЯ' : 'ПОДКЛЮЧИТЬСЯ',
+                style: const TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.5,
+                ),
+              ),
+            ),
+            if (connected) ...[
+              const SizedBox(height: 12),
+              Text(
+                '↓ ${_formatSpeed(_metrics?.downloadBps)} · ↑ ${_formatSpeed(_metrics?.uploadBps)}',
+                textAlign: TextAlign.center,
+                style: monoStyle(context, size: 13.5, weight: FontWeight.w700),
+              ),
+            ],
+            if (connected &&
+                (_settings.showMemory || _settings.showBattery)) ...[
+              const SizedBox(height: 5),
+              Text(
+                _resourcesLine(),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Palette.textMuted,
+                  fontSize: 12.5,
+                ),
+              ),
+            ],
+            if (vpn.error != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                vpn.error!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Palette.danger,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildServersSection() {
+    final filtered = _filtered;
+    final muted =
+        Theme.of(context).textTheme.bodySmall?.color ?? Palette.textMuted;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Text(
+              'Серверы',
+              style: TextStyle(fontSize: 21, fontWeight: FontWeight.w700),
+            ),
+            if (_servers.isNotEmpty) ...[
+              const SizedBox(width: 9),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Palette.borderGold),
+                ),
+                child: Text(
+                  '${_servers.length}',
+                  style: monoStyle(context, size: 12),
+                ),
+              ),
+            ],
+            const Spacer(),
+            if (_settings.grouped && _servers.isNotEmpty) ...[
+              IconButton(
+                tooltip: 'Свернуть все',
+                icon: const Icon(Icons.unfold_less),
+                onPressed: () => setState(() {
+                  for (final s in _servers) {
+                    _collapsed[s.country] = true;
+                  }
+                }),
+              ),
+              IconButton(
+                tooltip: 'Развернуть все',
+                icon: const Icon(Icons.unfold_more),
+                onPressed: () => setState(() => _collapsed.clear()),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                onChanged: (v) => setState(() => _search = v),
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search),
+                  hintText: 'Поиск',
+                  isDense: true,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Проверить пинг',
+              icon: const Icon(Icons.speed),
+              onPressed: _servers.isEmpty ? null : _pingAll,
+            ),
+            IconButton(
+              tooltip: 'Обновить подписки',
+              icon: const Icon(Icons.refresh),
+              onPressed: _loading ? null : _refresh,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (_loading)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (_servers.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 40),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'Пока нет серверов',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Добавьте ссылку на подписку или сервер.',
+                    style: TextStyle(color: muted),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ),
+            ),
+          )
+        else ...[
+          if (filtered.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Text('Ничего не найдено', style: TextStyle(color: muted)),
+            )
+          else
+            _settings.grouped ? _buildGrouped(filtered) : _buildFlat(filtered),
+        ],
+      ],
+    );
+  }
+
+  Widget _autoRow() {
+    return Card(
+      color: Palette.goldDim,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(3),
+        side: const BorderSide(color: Palette.borderGold),
+      ),
+      child: ListTile(
+        leading: const Icon(Icons.bolt, color: Palette.rust),
+        title: const Text(
+          'Автовыбор',
+          style: TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: const Text(
+          'Сервер с наименьшим пингом',
+          style: TextStyle(fontStyle: FontStyle.italic, fontSize: 12.5),
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: _autoSelect,
+      ),
+    );
+  }
+
+  Widget _buildFlat(List<Server> servers) {
+    return Column(
+      children: [
+        _autoRow(),
+        const SizedBox(height: 8),
+        ...servers.map(_serverTile),
+      ],
+    );
+  }
+
+  Widget _buildGrouped(List<Server> servers) {
+    final groups = <String, List<Server>>{};
+    for (final s in servers) {
+      groups.putIfAbsent(s.country.isEmpty ? '—' : s.country, () => []).add(s);
+    }
+    final entries = groups.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+
+    final children = <Widget>[_autoRow(), const SizedBox(height: 8)];
+    for (final entry in entries) {
+      final open = !(_collapsed[entry.key] ?? false);
+      children.add(
+        Card(
+          color: Palette.goldDim,
+          margin: EdgeInsets.zero,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(3),
+            side: const BorderSide(color: Palette.borderGold),
+          ),
+          child: ListTile(
+            dense: true,
+            title: Row(
+              children: [
+                if (entry.key != '—') ...[
+                  FlagIcon(country: entry.key, size: 18),
+                  const SizedBox(width: 8),
+                ],
+                Text(
+                  '${entry.key == '—' ? 'Без страны' : entry.key} · ${entry.value.length}',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ],
+            ),
+            trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
+            onTap: () => setState(() => _collapsed[entry.key] = !open),
+          ),
+        ),
+      );
+      if (open) {
+        children.addAll(entry.value.map(_serverTile));
+      }
+    }
+    return Column(children: children);
+  }
+
+  Widget _serverTile(Server server) {
+    final selected = _selected == server;
+    // Сравниваем по ключу: после обновления подписки экземпляры серверов новые.
+    final connected = _vpn.connected && _vpn.selected?.key == server.key;
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: selected ? Palette.goldDim : Colors.transparent,
+        border: Border(
+          left: BorderSide(
+            color: selected ? Palette.rust : Colors.transparent,
+            width: 2,
+          ),
+          bottom: const BorderSide(color: Palette.borderCard),
+        ),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: ListTile(
+          dense: true,
+          contentPadding: const EdgeInsets.only(left: 12, right: 4),
+          leading: server.country.isNotEmpty
+              ? FlagIcon(country: server.country, size: 24)
+              : null,
+          title: Text(
+            _label(server),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontWeight: connected ? FontWeight.w700 : FontWeight.w400,
+              fontSize: 15.5,
+            ),
+          ),
+          subtitle: server.isBalancer
+              ? const Text(
+                  'Балансер',
+                  style: TextStyle(fontStyle: FontStyle.italic, fontSize: 12),
+                )
+              : null,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (connected) ...[const InkCheck(), const SizedBox(width: 8)],
+              if (server.pingMs != null)
+                Text(
+                  '${server.pingMs} мс',
+                  style: monoStyle(context, size: 12),
+                ),
+              IconButton(
+                tooltip: 'Конфигурация',
+                icon: const Icon(Icons.chevron_right, size: 20),
+                onPressed: () => _showConfig(server),
+              ),
+            ],
+          ),
+          onTap: () => _selectServer(server),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFooter() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+      child: Column(
+        children: [
+          const PaperDivider(height: 12),
+          const SizedBox(height: 8),
+          Text(
+            '$kBrandName $kAppVersion · $importHint',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontFamily: kSerif,
+              fontStyle: FontStyle.italic,
+              fontSize: 14,
+              height: 1.35,
+              color: Palette.textMuted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

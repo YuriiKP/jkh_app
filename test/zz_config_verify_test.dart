@@ -1,0 +1,105 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:jkh_app/parser.dart';
+import 'package:jkh_app/vpn_config.dart';
+
+/// Полная проверка: каждый сервер подписки -> `tunnelConfig` -> `xray run -test`.
+/// Ничего не запускает наружу, только валидирует конфиг ядром и печатает
+/// диагностику маршрутизации/DNS.
+void main() {
+  final fixture = Platform.environment['JKH_SUB_FIXTURE'] ?? 'build/sub-happ.json';
+  final canRun = File(fixture).existsSync() &&
+      File('vendor/windows/xray.exe').existsSync();
+  test(
+    'все конфиги валидны для ядра и маршрутизация на месте',
+    () {
+      final raw = File(fixture).readAsStringSync();
+    final servers = parseSubscription(raw);
+
+    final dir = Directory('build/verify')..createSync(recursive: true);
+    for (final f in dir.listSync()) {
+      if (f is File) f.deleteSync();
+    }
+    final xray = File('vendor/windows/xray.exe').absolute.path;
+
+    final failures = <String>[];
+    var tested = 0;
+    for (var i = 0; i < servers.length; i++) {
+      final s = servers[i];
+      final cfg = tunnelConfig(s, windows: true);
+      final name = '${i.toString().padLeft(2, '0')}_${_safe(s.name)}.json';
+      final path = '${dir.path}/$name';
+      File(path).writeAsStringSync(const JsonEncoder.withIndent('  ').convert(cfg));
+
+      final outbounds = (cfg['outbounds'] as List).cast<Map>();
+      final routing = cfg['routing'] as Map?;
+      final rules = (routing?['rules'] as List? ?? const []).cast<Map>();
+      final dns = cfg['dns'] as Map?;
+      final dnsServers = (dns?['servers'] as List? ?? const []);
+
+      final inbound = (cfg['inbounds'] as List).first as Map;
+      final sniffing = inbound['sniffing'] as Map?;
+
+      final catchAll = rules.isNotEmpty ? _describe(rules.last) : 'нет правил';
+      final dangling = _danglingTargets(outbounds, rules);
+
+      final r = Process.runSync(xray, ['run', '-test', '-c', path]);
+      final ok = r.exitCode == 0;
+      if (!ok) failures.add(name);
+      tested++;
+
+      // ignore: avoid_print
+      print(
+        '${ok ? 'OK ' : 'FAIL'} $name\n'
+        '    inbounds=${(cfg['inbounds'] as List).length} '
+        'sniff=${sniffing?['enabled'] == true} '
+        'outbounds=${outbounds.map((o) => o['tag']).join(',')}\n'
+        '    dns=${dns != null ? '${dnsServers.length} серверов' : 'нет'} '
+        'rules=${rules.length} balancers=${(routing?['balancers'] as List? ?? const []).length}\n'
+        '    catch-all: $catchAll${dangling.isEmpty ? '' : ' | БИТЫЕ ССЫЛКИ: $dangling'}',
+      );
+      if (!ok) {
+        // ignore: avoid_print
+        print('  --- xray ---\n${r.stderr}\n${r.stdout}');
+      }
+    }
+
+    // ignore: avoid_print
+    print('проверено конфигов: $tested, ошибок: ${failures.length}');
+    expect(failures, isEmpty, reason: 'xray run -test упал: $failures');
+    },
+    skip: canRun ? false : 'нет $fixture или vendor/windows/xray.exe',
+  );
+}
+
+String _describe(Map rule) {
+  final target = rule['outboundTag'] ?? rule['balancerTag'] ?? '?';
+  final hasMatcher = rule.keys.any(
+    (k) =>
+        k != 'type' &&
+        k != 'outboundTag' &&
+        k != 'balancerTag' &&
+        k != 'inboundTag',
+  );
+  return hasMatcher ? 'matcher + $target' : 'CATCH-ALL -> $target';
+}
+
+String _danglingTargets(List<Map> outbounds, List<Map> rules) {
+  final tags = outbounds.map((o) => '${o['tag']}').toSet();
+  final dangling = <String>{};
+  for (final rule in rules) {
+    final t = rule['outboundTag'];
+    if (t is String && !tags.contains(t)) dangling.add(t);
+  }
+  return dangling.join(',');
+}
+
+String _safe(String name) {
+  return name
+      .replaceAll(RegExp(r'[^\w\u0400-\u04FF-]+'), '_')
+      .replaceAll(RegExp(r'_+'), '_')
+      .replaceAll(RegExp(r'^_|_$'), '');
+}

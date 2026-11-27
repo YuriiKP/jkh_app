@@ -1,0 +1,53 @@
+name: jkh_app
+description: "Jkh — жилищный канал хостинга. VPN-клиент на Xray-core."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  http: ^1.2.2
+  shared_preferences: ^2.3.2
+  path_provider: ^2.1.4
+  app_links: ^6.3.2
+  file_selector: ^1.0.3
+  pointycastle: ^3.9.1
+  basic_utils: ^5.7.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/update-public.pem
+    - assets/flags/
+    - assets/textures/
+
+  fonts:
+    - family: PTSerif
+      fonts:
+        - asset: assets/fonts/PT_Serif-Web-Regular.ttf
+        - asset: assets/fonts/PT_Serif-Web-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/PT_Serif-Web-Italic.ttf
+          style: italic
+        - asset: assets/fonts/PT_Serif-Web-BoldItalic.ttf
+          weight: 700
+          style: italic
+    - family: MarckScript
+      fonts:
+        - asset: assets/fonts/MarckScript-Regular.ttf
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono.ttf
+          weight: 400
+        - asset: assets/fonts/JetBrainsMono.ttf
+          weight: 700

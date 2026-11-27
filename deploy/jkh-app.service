@@ -1,0 +1,20 @@
+[Unit]
+Description=Jkh download site
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=jkh-web
+Group=jkh-web
+StateDirectory=jkh-web
+Environment=XDG_DATA_HOME=/var/lib/jkh-web
+Environment=XDG_CONFIG_HOME=/var/lib/jkh-web
+ExecStart=/usr/local/bin/jkh-caddy run --config /etc/jkh-app/Caddyfile --adapter caddyfile
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
