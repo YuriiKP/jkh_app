@@ -101,6 +101,33 @@ void main() {
     );
   });
 
+  test('сервер из Xray-JSON (профиль) тоже даёт ссылку', () {
+    const profile = '''
+    {
+      "remarks": "🇩🇪 Германия | VLESS",
+      "routing": {"rules": []},
+      "outbounds": [
+        {"protocol": "vless", "tag": "proxy", "settings": {"vnext": [
+          {"address": "de.example.com", "port": 443, "users": [{"id": "uuid-9", "encryption": "none"}]}
+        ]}, "streamSettings": {"network": "ws", "security": "tls",
+          "wsSettings": {"path": "/ws", "host": "de.example.com"},
+          "tlsSettings": {"serverName": "de.example.com", "fingerprint": "chrome", "alpn": []}}},
+        {"protocol": "freedom", "tag": "direct"}
+      ]
+    }''';
+    final server = single(profile);
+    final link = serverLink(server);
+    expect(link, isNotNull, reason: 'из профиля ссылка тоже собирается');
+    expect(link, startsWith('vless://'));
+    expect(link, contains('type=ws'));
+    expect(link, contains('security=tls'));
+    expect(link, contains('path=%2Fws'));
+    expect(link, contains('sni=de.example.com'));
+    final again = single(link!);
+    expect(again.host, 'de.example.com');
+    expect(again.port, 443);
+  });
+
   test('у профиля-балансера ссылки нет', () {
     const profile = '''
     {

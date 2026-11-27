@@ -67,6 +67,16 @@ String subscriptionFailure(int status, String body) {
   return detail.isEmpty ? 'HTTP $status' : 'HTTP $status · $detail';
 }
 
+/// `scheme://host[:port]` подписки — идентификатор провайдера для HWID.
+/// Для обычных ссылок и локальных конфигов возвращает `null`.
+String? sourceOrigin(String source) {
+  final uri = Uri.tryParse(source);
+  if (uri == null || !uri.hasAuthority || uri.host.isEmpty) return null;
+  if (uri.scheme != 'http' && uri.scheme != 'https') return null;
+  return '${uri.scheme}://${uri.host}'
+      '${uri.hasPort ? ':${uri.port}' : ''}';
+}
+
 /// Какой сервер считать выбранным после обновления списка.
 ///
 /// 1. Если сервер ещё есть в подписке — берём его свежий экземпляр (иначе
@@ -200,6 +210,12 @@ class _HomeScreenState extends State<HomeScreen> {
     final settings = await _store.load();
     setState(() => _settings = settings);
     widget.onThemeChanged?.call(settings.darkTheme);
+    // Подписки, добавленные до обновления, продолжают ходить со своим прежним
+    // HWID — иначе провайдер увидел бы новое устройство.
+    for (final source in settings.sources) {
+      final origin = sourceOrigin(source);
+      if (origin != null) await _store.keepLegacyHwid(origin);
+    }
     _loadCoreVersion();
     _scheduleRefresh();
     await _refresh();
@@ -299,10 +315,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return _SubscriptionResult(parseSubscription(source));
     }
     final uri = Uri.parse(source);
-    final origin =
-        '${uri.scheme}://${uri.host}'
-        '${uri.hasPort ? ':${uri.port}' : ''}';
-    final hwid = await _store.providerId(origin);
+    final hwid = await _store.providerId(sourceOrigin(source) ?? '$uri');
     // Просим полный Xray JSON: в нём есть «Автовыбор», торрент-профиль и описание.
     final request = uri.query.contains('format=')
         ? uri

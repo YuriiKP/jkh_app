@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -51,6 +52,9 @@ class SettingsStore {
   static const _kKillSwitch = 'killSwitch';
   static const _kDeviceId = 'deviceId';
 
+  /// Префикс ключа сохранённого HWID: `hwid:<origin>`.
+  static const _kHwid = 'hwid';
+
   Future<AppSettings> load() async {
     final prefs = await SharedPreferences.getInstance();
     return AppSettings(
@@ -73,10 +77,44 @@ class SettingsStore {
     await prefs.setBool(_kKillSwitch, s.killSwitch);
   }
 
-  /// Постоянный HWID для конкретного HTTPS-провайдера (HMAC от установочного id).
+  /// HWID для конкретного HTTPS-провайдера. Значение один раз сохраняется в
+  /// настройках: иначе обновление приложения меняло бы формат и провайдер видел
+  /// бы новое устройство (а у многих лимит устройств).
+  ///
+  /// Новым провайдерам достаётся UUID v4 — привычный панелям формат. Свой он у
+  /// каждого провайдера (HMAC от установочного id), поэтому провайдеры не могут
+  /// сопоставить устройство между собой.
   Future<String> providerId(String origin) async {
-    final id = await _deviceId();
-    return _hmacSha256Hex(id, origin);
+    final prefs = await SharedPreferences.getInstance();
+    final key = '$_kHwid:$origin';
+    final existing = prefs.getString(key);
+    if (existing != null && existing.isNotEmpty) return existing;
+    final value = await _uuidHwid(origin);
+    await prefs.setString(key, value);
+    return value;
+  }
+
+  /// Один раз сохраняет прежний (hex) HWID для уже добавленных подписок, чтобы
+  /// после обновления провайдер не счёл устройство новым.
+  Future<void> keepLegacyHwid(String origin) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = '$_kHwid:$origin';
+    if (prefs.containsKey(key)) return;
+    final digest = _hmacSha256(await _deviceId(), origin);
+    final hex = digest.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    await prefs.setString(key, hex);
+  }
+
+  Future<String> _uuidHwid(String origin) async {
+    final bytes = Uint8List.fromList(_hmacSha256(await _deviceId(), origin).sublist(0, 16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // версия 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // вариант RFC 4122
+    final hex = bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
+        '${hex.substring(20, 32)}';
   }
 
   Future<String> _deviceId() async {
@@ -92,9 +130,9 @@ class SettingsStore {
     return id;
   }
 
-  static String _hmacSha256Hex(String key, String message) {
+  static Uint8List _hmacSha256(String key, String message) {
     final hmac = HMac(SHA256Digest(), 64)..init(KeyParameter(utf8.encode(key)));
     final digest = hmac.process(utf8.encode(message));
-    return digest.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return Uint8List.fromList(digest);
   }
 }
