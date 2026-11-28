@@ -1,5 +1,7 @@
 # Jkh
 
+**English:** [README.en.md](README.en.md)
+
 **Jkh — жилищный канал хостинга.** VPN-клиент на Xray-core для Android и Windows.
 
 ## Что уже есть
