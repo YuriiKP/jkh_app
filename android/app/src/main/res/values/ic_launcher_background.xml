@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Цвет пергамента: им закрашивается всё, что открывает маска лаунчера
+         (параллакс/сжатие adaptive-иконки), чтобы не было белых полей. -->
+    <color name="ic_launcher_background">#F4D69D</color>
+</resources>
