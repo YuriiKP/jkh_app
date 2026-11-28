@@ -15,6 +15,7 @@ import 'models.dart';
 import 'paper.dart';
 import 'parser.dart';
 import 'ping.dart';
+import 'server_info.dart';
 import 'server_link.dart';
 import 'settings_sheet.dart';
 import 'store.dart';
@@ -1219,12 +1220,7 @@ class _HomeScreenState extends State<HomeScreen> {
               fontSize: 15.5,
             ),
           ),
-          subtitle: server.isBalancer
-              ? const Text(
-                  'Балансер',
-                  style: TextStyle(fontStyle: FontStyle.italic, fontSize: 12),
-                )
-              : null,
+          subtitle: _serverSubtitle(server),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -1243,6 +1239,22 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           onTap: () => _selectServer(server),
         ),
+      ),
+    );
+  }
+
+  /// Мелкая подпись под именем: протокол, транспорт, защита.
+  Widget? _serverSubtitle(Server server) {
+    final text = serverSubtitle(server);
+    if (text.isEmpty) return null;
+    return Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(
+        fontSize: 11.5,
+        color: Palette.textMuted,
+        height: 1.2,
       ),
     );
   }

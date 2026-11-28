@@ -10,9 +10,10 @@ import 'dart:convert';
 
 import 'models.dart';
 import 'parser.dart';
+import 'server_info.dart';
 
 String? serverLink(Server server) {
-  final outbound = _linkOutbound(server);
+  final outbound = serverOutbound(server);
   if (outbound == null || outbound.isEmpty) return null;
   final protocol = '${outbound['protocol'] ?? ''}';
   final settings = outbound['settings'];
@@ -95,24 +96,6 @@ String? serverLink(Server server) {
       final credentials = base64.encode(utf8.encode('$method:$password'));
       return 'ss://$credentials@${_authority(host, port)}'
           '#${Uri.encodeComponent(server.name)}';
-  }
-  return null;
-}
-
-/// Какой outbound описывает строку списка.
-///
-/// У серверов из Xray-JSON (профиль с маршрутизацией) сам `outbound` пуст, а
-/// узлы лежат в `profile.outbounds` — берём первый с настоящим адресом. У
-/// балансера («Автовыбор», «Торрент») одной ссылки нет.
-Map<String, dynamic>? _linkOutbound(Server server) {
-  if (server.profile == null) return server.outbound;
-  if (server.isBalancer) return null;
-  final outbounds = server.profile!['outbounds'];
-  if (outbounds is! List) return null;
-  for (final outbound in outbounds) {
-    if (outbound is! Map) continue;
-    if (outboundEndpoint(outbound) == null) continue;
-    return Map<String, dynamic>.from(outbound);
   }
   return null;
 }
