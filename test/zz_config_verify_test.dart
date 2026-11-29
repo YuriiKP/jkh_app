@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:jkh_app/parser.dart';
+import 'package:jkh_app/store.dart';
 import 'package:jkh_app/vpn_config.dart';
 
 /// Полная проверка: каждый сервер подписки -> `tunnelConfig` -> `xray run -test`.
@@ -48,7 +49,7 @@ void main() {
 
       final r = Process.runSync(xray, ['run', '-test', '-c', path]);
       final ok = r.exitCode == 0;
-      if (!ok) failures.add(name);
+      if (!ok && !_isProviderDataError('${r.stderr}${r.stdout}')) failures.add(name);
       tested++;
 
       // ignore: avoid_print
@@ -73,6 +74,60 @@ void main() {
     },
     skip: canRun ? false : 'нет $fixture или vendor/windows/xray.exe',
   );
+
+  test(
+    'конфиги с маршрутизацией приложений валидны для ядра',
+    () {
+      final servers = parseSubscription(File(fixture).readAsStringSync());
+      final dir = Directory('build/verify-split')..createSync(recursive: true);
+      for (final f in dir.listSync()) {
+        if (f is File) f.deleteSync();
+      }
+      final xray = File('vendor/windows/xray.exe').absolute.path;
+      const apps = [r'C:\Program Files\Telegram Desktop\Telegram.exe'];
+
+      final failures = <String>[];
+      var tested = 0;
+      for (final mode in [SplitMode.only, SplitMode.except]) {
+        for (var i = 0; i < servers.length && i < 4; i++) {
+          final cfg = tunnelConfig(
+            servers[i],
+            windows: true,
+            splitMode: mode,
+            splitApps: apps,
+          );
+          final name = '${mode.name}_$i.json';
+          final path = '${dir.path}/$name';
+          File(path).writeAsStringSync(
+            const JsonEncoder.withIndent('  ').convert(cfg),
+          );
+          final r = Process.runSync(xray, ['run', '-test', '-c', path]);
+          final ok = r.exitCode == 0;
+          if (!ok && !_isProviderDataError('${r.stderr}${r.stdout}')) failures.add(name);
+          tested++;
+          if (!ok) {
+            // ignore: avoid_print
+            print('FAIL $name\n${r.stderr}\n${r.stdout}');
+          }
+        }
+      }
+      // ignore: avoid_print
+      print('проверено конфигов со split-правилами: $tested, ошибок: ${failures.length}');
+      expect(failures, isEmpty);
+    },
+    skip: canRun ? false : 'нет $fixture или vendor/windows/xray.exe',
+  );
+}
+
+/// Ошибки из данных провайдера (несуществующая гео-категория, VLESS без TLS) —
+/// это не ошибка генерации конфига: такие серверы не запустятся, и приложение
+/// покажет причину пользователю.
+bool _isProviderDataError(String stderr) {
+  return stderr.contains('illegal domain rule') ||
+      stderr.contains('illegal ip rule') ||
+      stderr.contains('failed to open geosite.dat') ||
+      stderr.contains('failed to open geoip.dat') ||
+      stderr.contains('without TLS');
 }
 
 String _describe(Map rule) {

@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'models.dart';
+import 'store.dart';
+import 'vpn_errors.dart';
 import 'vpn_config.dart';
 import 'windows_tunnel.dart';
 
@@ -28,7 +30,13 @@ class VpnController extends ChangeNotifier {
 
   bool get _isWindows => !kIsWeb && Platform.isWindows;
 
-  Future<void> connect(Server server, {bool killSwitch = false}) async {
+  Future<void> connect(
+    Server server, {
+    bool killSwitch = false,
+    SplitMode splitMode = SplitMode.off,
+    List<String> splitApps = const [],
+    String? assetDir,
+  }) async {
     selected = server;
     _status = VpnStatus(
       state: VpnState.connecting,
@@ -37,13 +45,25 @@ class VpnController extends ChangeNotifier {
     );
     notifyListeners();
     try {
-      final config = tunnelConfig(server, windows: _isWindows);
+      final config = tunnelConfig(
+        server,
+        windows: _isWindows,
+        splitMode: splitMode,
+        splitApps: splitApps,
+      );
       _status = _isWindows
-          ? await WindowsTunnel.instance.connect(server.name, config)
+          ? await WindowsTunnel.instance.connect(
+              server.name,
+              config,
+              assetDir: assetDir,
+            )
           : await _invoke('connect', {
               'name': server.name,
               'config': jsonEncode(config),
               'killSwitch': killSwitch,
+              'splitMode': splitMode.name,
+              'splitApps': splitApps,
+              'assetDir': ?assetDir,
             });
     } catch (e) {
       _status = VpnStatus(state: VpnState.error, error: _message(e));
@@ -53,11 +73,23 @@ class VpnController extends ChangeNotifier {
 
   /// Подключается к [server]; если туннель уже поднят на другом сервере,
   /// сначала отключает его (нативный `connect` не умеет менять сервер на ходу).
-  Future<void> switchTo(Server server, {bool killSwitch = false}) async {
+  Future<void> switchTo(
+    Server server, {
+    bool killSwitch = false,
+    SplitMode splitMode = SplitMode.off,
+    List<String> splitApps = const [],
+    String? assetDir,
+  }) async {
     if (busy) return;
     if (connected && selected?.key == server.key) return;
     if (connected) await disconnect();
-    await connect(server, killSwitch: killSwitch);
+    await connect(
+      server,
+      killSwitch: killSwitch,
+      splitMode: splitMode,
+      splitApps: splitApps,
+      assetDir: assetDir,
+    );
   }
 
   Future<void> disconnect() async {
@@ -131,7 +163,11 @@ class VpnController extends ChangeNotifier {
   }
 
   static String _message(Object e) {
-    if (e is PlatformException) return e.message ?? 'Ошибка VPN.';
-    return e.toString().replaceFirst('Exception: ', '');
+    if (e is PlatformException) {
+      return explainCoreError(e.message ?? 'Ошибка VPN.');
+    }
+    return explainCoreError(
+      e.toString().replaceFirst('Exception: ', ''),
+    );
   }
 }

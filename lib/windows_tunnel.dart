@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'models.dart';
+import 'vpn_errors.dart';
 
 /// Запуск Xray-core на Windows через `xray.exe` (TUN + Wintun).
 ///
@@ -19,11 +20,12 @@ param(
   [Parameter(Mandatory)][string]$Config,
   [Parameter(Mandatory)][string]$Log,
   [Parameter(Mandatory)][string]$Stop,
-  [Parameter(Mandatory)][int]$Parent
+  [Parameter(Mandatory)][int]$Parent,
+  [string]$Asset = ''
 )
 $ErrorActionPreference = 'Stop'
 $exeDir = Split-Path -Parent $Xray
-$env:XRAY_LOCATION_ASSET = $exeDir
+$env:XRAY_LOCATION_ASSET = if ($Asset) { $Asset } else { $exeDir }
 $process = $null
 try {
   $process = Start-Process -FilePath $Xray -ArgumentList @('run','-config', ('"{0}"' -f $Config)) -WorkingDirectory $exeDir -RedirectStandardOutput $Log -RedirectStandardError ($Log + '.err') -PassThru -WindowStyle Hidden
@@ -41,13 +43,18 @@ try {
 ''';
 
   Process? _scriptProcess;
+  bool _scriptExited = false;
   Directory? _dir;
   VpnStatus _status = const VpnStatus();
   int _lastNetAt = 0;
   int _lastNetRx = 0;
   int _lastNetTx = 0;
 
-  Future<VpnStatus> connect(String name, Map<String, dynamic> config) async {
+  Future<VpnStatus> connect(
+    String name,
+    Map<String, dynamic> config, {
+    String? assetDir,
+  }) async {
     await disconnect();
 
     final exe = _xrayPath();
@@ -69,7 +76,14 @@ try {
 
     _status = VpnStatus(state: VpnState.connecting, serverName: name);
 
-    if (!await _launch(exe, configPath, logPath, stopPath, scriptPath)) {
+    if (!await _launch(
+      exe,
+      configPath,
+      logPath,
+      stopPath,
+      scriptPath,
+      assetDir ?? await _assetDir(exe),
+    )) {
       await _stop();
       return _status = VpnStatus(
         state: VpnState.error,
@@ -80,10 +94,13 @@ try {
     if (await _waitStarted(logPath)) {
       return _status = VpnStatus(state: VpnState.connected, serverName: name);
     }
+    final reason = await _failureDetails(logPath);
     await _stop();
     return _status = VpnStatus(
       state: VpnState.error,
-      error: 'Туннель Xray не запустился. Проверьте Wintun и права администратора.',
+      error: reason == null
+          ? 'Туннель Xray не запустился. Проверьте Wintun и права администратора.'
+          : 'Xray не запустился: $reason',
     );
   }
 
@@ -154,6 +171,7 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
     String logPath,
     String stopPath,
     String scriptPath,
+    String assetDir,
   ) async {
     try {
       final process = await Process.start('powershell', [
@@ -172,10 +190,13 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
         stopPath,
         '-Parent',
         '$pid',
+        if (assetDir.isNotEmpty) ...['-Asset', assetDir],
       ], runInShell: false);
       _scriptProcess = process;
+      _scriptExited = false;
       // Если Xray/скрипт завершится во время сеанса — показать ошибку.
       process.exitCode.then((_) {
+        _scriptExited = true;
         if (_status.state == VpnState.connected) {
           _status = VpnStatus(
             state: VpnState.error,
@@ -190,15 +211,33 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
   }
 
   Future<bool> _waitStarted(String logPath) async {
-    final deadline = DateTime.now().add(const Duration(seconds: 25));
+    // Ядро поднимает TUN за секунды; если не успело — ждать дольше незачем.
+    final deadline = DateTime.now().add(const Duration(seconds: 15));
     while (DateTime.now().isBefore(deadline)) {
       try {
         final log = await File(logPath).readAsString();
         if (log.contains('started')) return true;
       } catch (_) {}
+      // Xray упал при старте (например, битый конфиг подписки) — не ждём таймаут.
+      if (_scriptExited) return false;
       await Future.delayed(const Duration(milliseconds: 120));
     }
     return false;
+  }
+
+  /// Причина падения Xray из логов — показываем её как есть, без замалчивания.
+  Future<String?> _failureDetails(String logPath) async {
+    for (final path in [logPath, '$logPath.err']) {
+      try {
+        final text = await File(path).readAsString();
+        for (final line in text.split('\n')) {
+          final index = line.indexOf('Failed to start');
+          if (index < 0) continue;
+          return explainCoreError(line.substring(index + 'Failed to start:'.length).trim());
+        }
+      } catch (_) {}
+    }
+    return null;
   }
 
   Future<void> _stop() async {
@@ -223,6 +262,32 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
     } catch (_) {}
     _scriptProcess = null;
     _dir = null;
+  }
+
+  /// Каталог геофайлов для Xray: копия рядом с exe может быть доступна только
+  /// на чтение, а при `geodata` в подписке ядро их ещё и перезаписывает.
+  /// Кладу рабочие копии в профиль пользователя.
+  Future<String> _assetDir(String exe) async {
+    try {
+      final base = Platform.environment['LOCALAPPDATA'];
+      if (base == null || base.isEmpty) return '';
+      final dir = Directory('$base\\Jkh\\geo');
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      final source = Directory('${File(exe).parent.path}\\xray');
+      if (!source.existsSync()) return '';
+      for (final name in ['geosite.dat', 'geoip.dat']) {
+        final target = File('${dir.path}\\$name');
+        final origin = File('${source.path}\\$name');
+        if (!origin.existsSync()) continue;
+        if (!target.existsSync() ||
+            target.lengthSync() != origin.lengthSync()) {
+          origin.copySync(target.path);
+        }
+      }
+      return dir.path;
+    } catch (_) {
+      return '';
+    }
   }
 
   String? _xrayPath() {

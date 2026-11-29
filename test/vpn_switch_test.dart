@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:jkh_app/models.dart';
+import 'package:jkh_app/store.dart';
 import 'package:jkh_app/vpn_service.dart';
 
 Server _server(String name) =>
@@ -12,6 +13,8 @@ class _FakeVpnController extends VpnController {
   bool connectedValue = false;
   bool busyValue = false;
   bool? lastKillSwitch;
+  SplitMode? lastSplitMode;
+  List<String>? lastSplitApps;
 
   @override
   bool get connected => connectedValue;
@@ -20,9 +23,17 @@ class _FakeVpnController extends VpnController {
   bool get busy => busyValue;
 
   @override
-  Future<void> connect(Server server, {bool killSwitch = false}) async {
+  Future<void> connect(
+    Server server, {
+    bool killSwitch = false,
+    SplitMode splitMode = SplitMode.off,
+    List<String> splitApps = const [],
+    String? assetDir,
+  }) async {
     calls.add('connect:${server.name}');
     lastKillSwitch = killSwitch;
+    lastSplitMode = splitMode;
+    lastSplitApps = splitApps;
     connectedValue = true;
     selected = server;
   }

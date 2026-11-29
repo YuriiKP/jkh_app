@@ -4,17 +4,23 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Base64
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 /// Точка входа Android: связывает Dart (MethodChannel `ru.jkh.vpn/native`)
@@ -46,11 +52,16 @@ class MainActivity : FlutterActivity() {
                         val name = call.argument<String>("name") ?: ""
                         val configText = call.argument<String>("config") ?: "{}"
                         val killSwitch = call.argument<Boolean>("killSwitch") ?: false
+                        // Сплит-туннель: off / only (только выбранные) / except.
+                        val splitMode = call.argument<String>("splitMode") ?: "off"
+                        val splitApps = call.argument<List<String>>("splitApps") ?: emptyList()
                         val options = try {
                             JSONObject()
                                 .put("name", name)
                                 .put("config", JSONObject(configText))
                                 .put("killSwitch", killSwitch)
+                                .put("splitMode", splitMode)
+                                .put("splitApps", JSONArray(splitApps))
                         } catch (e: Exception) {
                             result.error("bad_config", "Некорректная конфигурация.", null)
                             return@setMethodCallHandler
@@ -81,9 +92,57 @@ class MainActivity : FlutterActivity() {
                         installApk()
                         result.success(JkhVpnService.status())
                     }
+                    // Список приложений для маршрутизации отдельных приложений.
+                    "packages" -> result.success(installedPackages())
+                    "packageIcon" -> {
+                        val name = call.argument<String>("package") ?: ""
+                        result.success(packageIcon(name))
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun installedPackages(): List<Map<String, Any?>> {
+        val manager = packageManager
+        val apps = manager.getInstalledApplications(PackageManager.GET_META_DATA)
+        val result = ArrayList<Map<String, Any?>>(apps.size)
+        for (app in apps) {
+            if (app.packageName == packageName) continue
+            val label = try {
+                manager.getApplicationLabel(app).toString()
+            } catch (e: Exception) {
+                app.packageName
+            }
+            result.add(
+                mapOf(
+                    "package" to app.packageName,
+                    "label" to label,
+                    "system" to ((app.flags and ApplicationInfo.FLAG_SYSTEM) != 0),
+                ),
+            )
+        }
+        result.sortBy { (it["label"] as? String)?.lowercase() ?: "" }
+        return result
+    }
+
+    /// Иконка приложения в base64 PNG — грузится поштучно, когда строка видна.
+    private fun packageIcon(name: String): String? {
+        return try {
+            val info = packageManager.getApplicationInfo(name, 0)
+            val drawable = packageManager.getApplicationIcon(info)
+            val size = (48 * resources.displayMetrics.density).toInt().coerceIn(48, 192)
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            val stream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            bitmap.recycle()
+            Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun startTunnel(options: JSONObject) {

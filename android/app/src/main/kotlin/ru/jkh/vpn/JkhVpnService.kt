@@ -22,6 +22,7 @@ import android.os.Process
 import android.os.SystemClock
 import libXray.DialerController
 import libXray.LibXray
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -200,10 +201,37 @@ class JkhVpnService : VpnService() {
             if (options.optBoolean("killSwitch")) {
                 builder.setBlocking(true)
             }
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (e: PackageManager.NameNotFoundException) {
-                throw IOException("Не удалось настроить сеть Jkh.")
+            // Маршрутизация отдельных приложений. В режиме «только выбранные»
+            // список разрешённых нельзя смешивать с запрещёнными, поэтому себя
+            // исключаем лишь в остальных режимах.
+            val splitMode = options.optString("splitMode", "off")
+            val splitApps = options.optJSONArray("splitApps") ?: JSONArray()
+            val selected = (0 until splitApps.length())
+                .map { splitApps.optString(it) }
+                .filter { it.isNotEmpty() && it != packageName }
+            if (splitMode == "only" && selected.isNotEmpty()) {
+                for (pkg in selected) {
+                    try {
+                        builder.addAllowedApplication(pkg)
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        // Приложение удалили — просто пропускаем.
+                    }
+                }
+            } else {
+                try {
+                    builder.addDisallowedApplication(packageName)
+                } catch (e: PackageManager.NameNotFoundException) {
+                    throw IOException("Не удалось настроить сеть Jkh.")
+                }
+                if (splitMode == "except") {
+                    for (pkg in selected) {
+                        try {
+                            builder.addDisallowedApplication(pkg)
+                        } catch (e: PackageManager.NameNotFoundException) {
+                            // Приложение удалили — просто пропускаем.
+                        }
+                    }
+                }
             }
             val established = builder.establish()
             if (established == null) throw IOException("Android не создал VPN-интерфейс.")
@@ -224,9 +252,18 @@ class JkhVpnService : VpnService() {
             val env = JSONObject().put("xray.tun.fd", tun!!.fd.toString())
             val geodata = File(filesDir, "geodata")
             val profile = config.toString()
+            // Геофайлы провайдера (профиль маршрутизации Happ/Incy): если
+            // приложение их скачало, берём этот каталог вместо общих баз.
+            val providerGeo = options.optString("assetDir", "")
+            val providerDir = if (providerGeo.isNotEmpty()) File(providerGeo) else null
+            val hasProviderGeo = providerDir != null &&
+                File(providerDir, "geosite.dat").isFile &&
+                File(providerDir, "geoip.dat").isFile
             val needsGeoIp = GEOIP.matcher(profile).find()
             val needsGeoSite = GEOSITE.matcher(profile).find()
-            if (needsGeoIp || needsGeoSite) {
+            if (hasProviderGeo) {
+                env.put("xray.location.asset", providerDir!!.absolutePath)
+            } else if (needsGeoIp || needsGeoSite) {
                 if (needsGeoIp) copyGeoData(geodata, "geoip.dat")
                 if (needsGeoSite) copyGeoData(geodata, "geosite.dat")
                 env.put("xray.location.asset", geodata.absolutePath)

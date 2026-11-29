@@ -14,6 +14,12 @@ class AppSettings {
   final bool darkTheme;
   final bool killSwitch;
 
+  /// Маршрутизация отдельных приложений (только Android):
+  /// [SplitMode.off] — через VPN идут все, [only] — только выбранные,
+  /// [except] — все, кроме выбранных.
+  final SplitMode splitMode;
+  final List<String> splitApps;
+
   const AppSettings({
     this.sources = const [],
     this.grouped = false,
@@ -21,6 +27,8 @@ class AppSettings {
     this.subscriptionRefreshMinutes = 60,
     this.darkTheme = true,
     this.killSwitch = false,
+    this.splitMode = SplitMode.off,
+    this.splitApps = const [],
   });
 
   AppSettings copyWith({
@@ -30,6 +38,8 @@ class AppSettings {
     int? subscriptionRefreshMinutes,
     bool? darkTheme,
     bool? killSwitch,
+    SplitMode? splitMode,
+    List<String>? splitApps,
   }) {
     return AppSettings(
       sources: sources ?? this.sources,
@@ -39,6 +49,22 @@ class AppSettings {
           subscriptionRefreshMinutes ?? this.subscriptionRefreshMinutes,
       darkTheme: darkTheme ?? this.darkTheme,
       killSwitch: killSwitch ?? this.killSwitch,
+      splitMode: splitMode ?? this.splitMode,
+      splitApps: splitApps ?? this.splitApps,
+    );
+  }
+}
+
+/// Режим «какие приложения пускать через VPN».
+enum SplitMode {
+  off,
+  only,
+  except;
+
+  static SplitMode fromName(String? name) {
+    return SplitMode.values.firstWhere(
+      (mode) => mode.name == name,
+      orElse: () => SplitMode.off,
     );
   }
 }
@@ -50,6 +76,8 @@ class SettingsStore {
   static const _kRefresh = 'subscriptionRefreshMinutes';
   static const _kTheme = 'darkTheme';
   static const _kKillSwitch = 'killSwitch';
+  static const _kSplitMode = 'splitMode';
+  static const _kSplitApps = 'splitApps';
   static const _kDeviceId = 'deviceId';
 
   /// Префикс ключа сохранённого HWID: `hwid:<origin>`.
@@ -64,6 +92,8 @@ class SettingsStore {
       subscriptionRefreshMinutes: prefs.getInt(_kRefresh) ?? 60,
       darkTheme: prefs.getBool(_kTheme) ?? true,
       killSwitch: prefs.getBool(_kKillSwitch) ?? false,
+      splitMode: SplitMode.fromName(prefs.getString(_kSplitMode)),
+      splitApps: prefs.getStringList(_kSplitApps) ?? const [],
     );
   }
 
@@ -75,6 +105,8 @@ class SettingsStore {
     await prefs.setInt(_kRefresh, s.subscriptionRefreshMinutes);
     await prefs.setBool(_kTheme, s.darkTheme);
     await prefs.setBool(_kKillSwitch, s.killSwitch);
+    await prefs.setString(_kSplitMode, s.splitMode.name);
+    await prefs.setStringList(_kSplitApps, s.splitApps);
   }
 
   /// HWID для конкретного HTTPS-провайдера. Значение один раз сохраняется в

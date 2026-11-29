@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Список приложений для маршрутизации отдельных приложений. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Постоянное уведомление с состоянием VPN (шторка, кнопка «Отключить»). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -36,6 +38,7 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="jkh" android:host="import"/>
                 <data android:scheme="jkh" android:host="add"/>
+                <data android:scheme="jkh" android:host="routing"/>
             </intent-filter>
             <!-- Веб-импорт https://app.jkh.example/import?url=... (App Links) -->
             <intent-filter android:autoVerify="true">

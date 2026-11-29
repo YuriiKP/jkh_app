@@ -2,7 +2,11 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'app_routing.dart';
+import 'app_routing_windows.dart';
 import 'app_theme.dart';
+import 'geo_settings.dart';
+import 'geo_store.dart';
 import 'config.dart';
 import 'store.dart';
 import 'update_service.dart';
@@ -14,12 +18,18 @@ class SettingsSheet extends StatefulWidget {
   final Future<bool> Function(String) onRemoveSource;
   final String coreVersion;
 
+  /// Геофайлы провайдеров: хранилище и заголовок подписки для списка.
+  final Future<GeoStore?> Function()? geo;
+  final String Function(String source)? sourceTitle;
+
   const SettingsSheet({
     super.key,
     required this.settings,
     required this.onChanged,
     required this.onRemoveSource,
     required this.coreVersion,
+    this.geo,
+    this.sourceTitle,
   });
 
   @override
@@ -36,6 +46,38 @@ class _SettingsSheetState extends State<SettingsSheet> {
   void _apply(AppSettings next) {
     setState(() => _s = next);
     widget.onChanged(next);
+  }
+
+  String _splitSummary() {
+    final count = _s.splitApps.length;
+    return switch (_s.splitMode) {
+      SplitMode.off => 'Все приложения через VPN',
+      SplitMode.only => 'Через VPN только выбранные · $count',
+      SplitMode.except => 'Мимо VPN выбранные · $count',
+    };
+  }
+
+  Future<void> _openAppRouting() async {
+    final next = await showAppRouting(context, _s);
+    if (next == null) return;
+    _apply(next);
+  }
+
+  Future<void> _openWindowsAppRouting() async {
+    final next = await showWindowsAppRouting(context, _s);
+    if (next == null) return;
+    _apply(next);
+  }
+
+  Future<void> _openGeoProfiles() async {
+    final store = await widget.geo?.call();
+    if (store == null || !mounted) return;
+    await showGeoProfiles(
+      context,
+      geo: store,
+      sources: _s.sources,
+      titleFor: widget.sourceTitle ?? (source) => source,
+    );
   }
 
   Future<void> _checkUpdate() async {
@@ -113,6 +155,27 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 value: _s.killSwitch,
                 onChanged: (v) => _apply(_s.copyWith(killSwitch: v)),
               ),
+              if (widget.geo != null)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Геофайлы провайдеров'),
+                  subtitle: const Text(
+                    'Профили маршрутизации Happ/Incy: geosite.dat и geoip.dat '
+                    'провайдера',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _openGeoProfiles,
+                ),
+              if (Platform.isAndroid || Platform.isWindows)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Маршрутизация приложений'),
+                  subtitle: Text(_splitSummary()),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: Platform.isWindows
+                      ? _openWindowsAppRouting
+                      : _openAppRouting,
+                ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Тема'),

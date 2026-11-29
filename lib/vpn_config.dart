@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'models.dart';
 import 'parser.dart';
+import 'store.dart';
 
 /// Генерация Xray-конфигурации с TUN-инбаундом (для системного VPN)
 /// из одного сервера или пула «Автовыбор».
@@ -11,6 +12,75 @@ const int kMaxBalancerNodes = 24;
 const String _poolPrefix = 'jkh-pool-';
 const String _bestTag = 'jkh-best';
 const String _directTag = 'jkh-ru-direct';
+const String _appDirectTag = 'jkh-app-direct';
+
+/// Правила маршрутизации по процессу (нужны на Windows).
+///
+/// Xray v26 умеет `"process": ["app.exe"]` — совпадение по имени exe, полному
+/// пути или папке, и это работает для TUN-инбаунда: процесс определяется по
+/// адресу сокета. Android фильтрует приложения нативно, через VpnService.
+List<Map<String, dynamic>> appRoutingRules(
+  SplitMode mode,
+  List<String> apps, {
+  required String proxyTag,
+  required String directTag,
+}) {
+  final process = _processNames(apps);
+  if (mode == SplitMode.off || process.isEmpty) return const [];
+  final select = <String, dynamic>{'type': 'field', 'process': process};
+  switch (mode) {
+    case SplitMode.except:
+      // Отмеченные приложения ходят мимо туннеля, остальной трафик — по
+      // обычным правилам подписки.
+      return [
+        {...select, 'outboundTag': directTag},
+      ];
+    case SplitMode.only:
+      // Только отмеченные идут в туннель, всё остальное — напрямую. Правила
+      // подписки ниже остаются, но до них дело не доходит.
+      return [
+        {...select, 'outboundTag': proxyTag},
+        {'type': 'field', 'network': 'tcp,udp', 'outboundTag': directTag},
+      ];
+    case SplitMode.off:
+      return const [];
+  }
+}
+
+/// Имена exe для правила: путь `C:\...\app.exe` → `app.exe`.
+List<String> _processNames(List<String> apps) {
+  final names = <String>{};
+  for (final app in apps) {
+    final trimmed = app.trim();
+    if (trimmed.isEmpty) continue;
+    names.add(trimmed.split(RegExp(r'[\\/]')).last);
+  }
+  return names.toList()..sort();
+}
+
+/// Тег выхода, в который подписка по умолчанию отправляет трафик.
+String _proxyTag(Map<String, dynamic> config) {
+  final routing = config['routing'];
+  if (routing is Map) {
+    final balancers = routing['balancers'];
+    if (balancers is List) {
+      for (final balancer in balancers) {
+        if (balancer is Map && balancer['tag'] != null) {
+          return '${balancer['tag']}';
+        }
+      }
+    }
+  }
+  final outbounds = config['outbounds'];
+  if (outbounds is List) {
+    for (final outbound in outbounds) {
+      if (outbound is Map && outbound['tag'] != null) {
+        if (outboundEndpoint(outbound) != null) return '${outbound['tag']}';
+      }
+    }
+  }
+  return 'node';
+}
 
 bool isBalancer(Server server) => server.profile != null;
 
@@ -34,14 +104,34 @@ Map<String, dynamic> baseTunnelConfig({required bool windows}) {
 }
 
 /// Полный конфиг для одного сервера.
-Map<String, dynamic> tunnelConfig(Server server, {required bool windows}) {
+Map<String, dynamic> tunnelConfig(
+  Server server, {
+  required bool windows,
+  SplitMode splitMode = SplitMode.off,
+  List<String> splitApps = const [],
+}) {
   final tunnel = baseTunnelConfig(windows: windows);
+  final split = windows && splitMode != SplitMode.off && splitApps.isNotEmpty;
   if (server.profile == null) {
+    final outbounds = <Map<String, dynamic>>[
+      {...server.outbound, 'tag': 'node'},
+    ];
+    final rules = <Map<String, dynamic>>[];
+    if (split) {
+      outbounds.add({'tag': _appDirectTag, 'protocol': 'freedom'});
+      rules.addAll(
+        appRoutingRules(
+          splitMode,
+          splitApps,
+          proxyTag: 'node',
+          directTag: _appDirectTag,
+        ),
+      );
+    }
     return {
       ...tunnel,
-      'outbounds': [
-        {...server.outbound, 'tag': 'node'},
-      ],
+      'outbounds': outbounds,
+      if (rules.isNotEmpty) 'routing': {'rules': rules},
     };
   }
 
@@ -89,47 +179,37 @@ Map<String, dynamic> tunnelConfig(Server server, {required bool windows}) {
     // balancers, …), меняя только правила под наш TUN-инбаунд.
     result['routing'] = {...routing, 'rules': rules};
   }
-  return _sanitizeGeo(result);
+  if (split) _applySplitRouting(result, splitMode, splitApps);
+  return result;
 }
 
-/// Категории geosite, которых нет в актуальном `geosite.dat`.
-/// Xray падает при старте, если конфиг ссылается на отсутствующую категорию
-/// (например `geosite:win-spy`), поэтому такие ссылки вычищаем.
-const Set<String> _missingGeosite = {'win-spy'};
+/// Вставляет правила для отдельных приложений в готовый конфиг подписки.
+void _applySplitRouting(
+  Map<String, dynamic> config,
+  SplitMode mode,
+  List<String> apps,
+) {
+  final outbounds = List<dynamic>.from(
+    config['outbounds'] as List? ?? const <dynamic>[],
+  )..add({'tag': _appDirectTag, 'protocol': 'freedom'});
+  config['outbounds'] = outbounds;
 
-bool _isMissingGeosite(String value) {
-  final match = RegExp(r'^geosite:([A-Za-z0-9!_-]+)$').firstMatch(value);
-  return match != null &&
-      _missingGeosite.contains(match.group(1)!.toLowerCase());
-}
-
-Map<String, dynamic> _sanitizeGeo(Map<String, dynamic> config) {
-  final dns = config['dns'];
-  if (dns is Map && dns['hosts'] is Map) {
-    final hosts = Map<String, dynamic>.from(dns['hosts'] as Map)
-      ..removeWhere((key, _) => _isMissingGeosite(key));
-    config['dns'] = Map<String, dynamic>.from(dns)..['hosts'] = hosts;
-  }
-  final routing = config['routing'];
-  if (routing is Map && routing['rules'] is List) {
-    final cleaned = <dynamic>[];
-    for (final rule in routing['rules'] as List) {
-      if (rule is! Map) {
-        cleaned.add(rule);
-        continue;
-      }
-      final copy = Map<String, dynamic>.from(rule);
-      final domains = copy['domain'];
-      if (domains is List) {
-        copy['domain'] = domains
-            .where((d) => !_isMissingGeosite('$d'))
-            .toList();
-      }
-      cleaned.add(copy);
-    }
-    config['routing'] = Map<String, dynamic>.from(routing)..['rules'] = cleaned;
-  }
-  return config;
+  final routing = Map<String, dynamic>.from(
+    config['routing'] as Map? ?? const <String, dynamic>{},
+  );
+  final existing = List<dynamic>.from(
+    routing['rules'] as List? ?? const <dynamic>[],
+  );
+  routing['rules'] = [
+    ...appRoutingRules(
+      mode,
+      apps,
+      proxyTag: _proxyTag(config),
+      directTag: _appDirectTag,
+    ),
+    ...existing,
+  ];
+  config['routing'] = routing;
 }
 
 /// Уникальные пары host:port для предварительного пинга.

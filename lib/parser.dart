@@ -20,7 +20,7 @@ final RegExp _supported = RegExp(
   caseSensitive: false,
 );
 final RegExp _appLink = RegExp(
-  r'^(?:jkh|happ|v2raytun|v2rayn)://(?:import|add)(?:/([^?#]*))?(?=[?#]|$)',
+  r'^(?:jkh|happ|v2raytun|v2rayn)://(?:import|add)(?=[/?#]|$)',
   caseSensitive: false,
 );
 
@@ -55,13 +55,23 @@ String? importPayload(String input) {
   final app = _appLink.firstMatch(input);
   if (!web && app == null) return null;
 
-  final encoded = uri.queryParameters['url'] ?? uri.queryParameters['data'];
-  final fromPath = app?.group(1);
+  final fromQuery = uri.queryParameters['url'] ?? uri.queryParameters['data'];
   String value;
-  if (encoded != null) {
-    value = encoded.trim();
+  if (app != null) {
+    // Всё после `add/` — сама ссылка; параметры `?`/`#` принадлежат ей.
+    var tail = input.substring(app.end);
+    if (tail.startsWith('/')) tail = tail.substring(1);
+    value = tail.startsWith('?') ? '' : tail.trim();
+    if (value.isEmpty) value = (fromQuery ?? '').trim();
   } else {
-    value = fromPath == null ? '' : Uri.decodeComponent(fromPath).trim();
+    value = (fromQuery ?? '').trim();
+  }
+  if (value.isEmpty) return null;
+  if (!_supported.hasMatch(value)) {
+    try {
+      final decoded = Uri.decodeComponent(value);
+      if (_supported.hasMatch(decoded)) value = decoded;
+    } catch (_) {}
   }
   if (!_supported.hasMatch(value)) return null;
   return value;
@@ -496,7 +506,8 @@ List<Server> _jsonNodes(dynamic root) {
         (profile['routing'] != null ||
             profile['dns'] != null ||
             profile['observatory'] != null ||
-            profile['fakedns'] != null);
+            profile['fakedns'] != null ||
+            profile['geodata'] != null);
 
     if (hasRouting) {
       // Полный профиль с маршрутизацией — одна строка списка, как её прислал
@@ -511,6 +522,9 @@ List<Server> _jsonNodes(dynamic root) {
       if (profileName.isEmpty) continue;
       final config = <String, dynamic>{
         'outbounds': outbounds,
+        // Провайдер может приложить свои геофайлы: Xray скачает их по этим
+        // URL в каталог assets и будет обновлять (см. tunnelConfig).
+        if (profile['geodata'] != null) 'geodata': profile['geodata'],
         if (profile['routing'] != null) 'routing': profile['routing'],
         if (profile['dns'] != null) 'dns': profile['dns'],
         if (profile['policy'] != null) 'policy': profile['policy'],

@@ -15,6 +15,8 @@ import 'models.dart';
 import 'paper.dart';
 import 'parser.dart';
 import 'ping.dart';
+import 'geo_store.dart';
+import 'routing_profile.dart';
 import 'server_info.dart';
 import 'server_link.dart';
 import 'settings_sheet.dart';
@@ -33,7 +35,15 @@ class _SubscriptionResult {
 
   /// Заголовок подписки из ответа провайдера (`Profile-Title`).
   final String? title;
-  const _SubscriptionResult(this.servers, {this.announce, this.title});
+
+  /// Профиль маршрутизации (Happ/Incy) со ссылками на геофайлы провайдера.
+  final RoutingProfile? routing;
+  const _SubscriptionResult(
+    this.servers, {
+    this.announce,
+    this.title,
+    this.routing,
+  });
 }
 
 /// Декодирует значение заголовка вроде `Announce: base64:...`.
@@ -135,6 +145,11 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, String> _sourceErrors = {};
   final Set<String> _refreshing = {};
 
+  /// Геофайлы провайдеров (профили маршрутизации Happ/Incy).
+  GeoStore? _geo;
+  Future<GeoStore?>? _geoFuture;
+  final Map<String, String> _geoErrors = {};
+
   String _search = '';
   final Map<String, bool> _collapsed = {};
   final Map<String, bool> _providerCollapsed = {};
@@ -198,9 +213,58 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// Одна и та же ссылка приходит дважды (initial link + поток) — не дублируем.
+  String? _lastLink;
+  DateTime? _lastLinkAt;
+
   void _handleLink(Uri uri) {
-    final payload = importPayload(uri.toString());
+    final link = uri.toString();
+    final now = DateTime.now();
+    final previous = _lastLinkAt;
+    if (link == _lastLink &&
+        previous != null &&
+        now.difference(previous) < const Duration(seconds: 3)) {
+      return;
+    }
+    _lastLink = link;
+    _lastLinkAt = now;
+    final routing = parseRoutingDeepLink(link);
+    if (routing != null) {
+      unawaited(_applyRoutingLink(routing));
+      return;
+    }
+    final payload = importPayload(link);
     if (payload != null) _addSource(payload);
+  }
+
+  /// Диплинк маршрутизации: `jkh://routing/onadd/<base64>` или `…/off`.
+  Future<void> _applyRoutingLink(RoutingDeepLink link) async {
+    final geo = await _ensureGeo();
+    if (geo == null) {
+      if (mounted) setState(() => _notice = 'Не удалось открыть хранилище гео.');
+      return;
+    }
+    if (link.off) {
+      await geo.setRoutingEnabled(false);
+      if (!mounted) return;
+      setState(() => _notice = 'Маршрутизация провайдеров отключена.');
+      return;
+    }
+    final profile = link.profile;
+    if (profile == null) return;
+    await geo.setRoutingEnabled(true);
+    final state = await geo.applyProfile(
+      GeoStore.globalKey,
+      profile,
+      force: true,
+    );
+    if (!mounted) return;
+    final error = state.error;
+    setState(() {
+      _notice = error == null
+          ? 'Профиль маршрутизации «${profile.name}» добавлен.'
+          : 'Профиль добавлен, но геофайлы не скачались: $error';
+    });
   }
 
   void _onVpn() {
@@ -210,6 +274,8 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _init() async {
     final settings = await _store.load();
     setState(() => _settings = settings);
+    // Геофайлы провайдеров готовим в фоне: первый экран не ждёт диск/сеть.
+    unawaited(_ensureGeo());
     widget.onThemeChanged?.call(settings.darkTheme);
     // Подписки, добавленные до обновления, продолжают ходить со своим прежним
     // HWID — иначе провайдер увидел бы новое устройство.
@@ -272,9 +338,86 @@ class _HomeScreenState extends State<HomeScreen> {
       _titles[source] = result.title;
       _announces[source] = result.announce;
       _sourceErrors.remove(source);
+      // Геофайлы провайдера качаем в фоне: без них конфиг может не запуститься.
+      unawaited(_syncGeo(source, result.routing));
     } catch (e) {
       _sourceErrors[source] = _errorText(e);
     }
+  }
+
+  /// Открывает хранилище геофайлов один раз за запуск.
+  Future<GeoStore?> _ensureGeo() {
+    return _geoFuture ??= () async {
+      try {
+        final store = await GeoStore.instance();
+        await store.prune({
+          ..._settings.sources,
+          GeoStore.globalKey,
+        });
+        _geo = store;
+        // Докачиваем геофайлы, которых нет (например, после сбоя или удаления).
+        unawaited(store.syncMissing());
+        return store;
+      } catch (_) {
+        return null;
+      }
+    }();
+  }
+
+  /// Сохраняет профиль маршрутизации и при необходимости скачивает геофайлы.
+  Future<void> _syncGeo(String source, RoutingProfile? profile) async {
+    final geo = _geo ?? await _ensureGeo();
+    if (geo == null) return;
+    final state = await geo.applyProfile(source, profile);
+    if (!mounted) return;
+    setState(() {
+      if (state.error == null) {
+        _geoErrors.remove(source);
+      } else {
+        _geoErrors[source] = 'Геофайлы провайдера: ${state.error}';
+      }
+    });
+  }
+
+  /// Каталог геофайлов провайдера, если они уже скачаны.
+  String? _assetDirForSource(String source) => _geo?.assetDirFor(source);
+
+  /// Перед подключением убеждаемся, что геофайлы провайдера на месте.
+  Future<void> _prepareGeoFor(Server server) async {
+    final source = _sourceOf(server);
+    if (source == null) return;
+    final geo = await _ensureGeo();
+    if (geo == null) return;
+    // Профиль своей подписки важнее общего из диплинка.
+    final own = geo.profileFor(source);
+    final key = own != null ? source : GeoStore.globalKey;
+    final profile = own ?? geo.profileFor(GeoStore.globalKey);
+    if (profile == null || !profile.enabled || !profile.hasBothGeos) return;
+    final state = geo.stateFor(key);
+    if (state.dir != null && state.error == null) return;
+    if (mounted) {
+      setState(() => _notice = 'Скачиваем геофайлы провайдера…');
+    }
+    final result = await geo.applyProfile(key, profile);
+    if (!mounted) return;
+    setState(() {
+      _notice = result.error;
+      if (result.error == null) {
+        _geoErrors.remove(source);
+      } else {
+        _geoErrors[source] = 'Геофайлы провайдера: ${result.error}';
+      }
+    });
+  }
+
+  /// Из какой подписки пришёл сервер (для геофайлов).
+  String? _sourceOf(Server server) {
+    for (final entry in _lastGood.entries) {
+      if (entry.value.any((item) => item.key == server.key)) {
+        return entry.key;
+      }
+    }
+    return null;
   }
 
   /// Текст ошибки без технического префикса («Exception: », «FormatException: »).
@@ -335,7 +478,7 @@ class _HomeScreenState extends State<HomeScreen> {
             'X-HWID': hwid,
           },
         )
-        .timeout(const Duration(seconds: 25));
+        .timeout(const Duration(seconds: 20));
     if (response.statusCode != 200) {
       throw Exception(
         subscriptionFailure(
@@ -344,10 +487,19 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     }
+    final body = utf8.decode(response.bodyBytes);
+    // Профиль маршрутизации: заголовок `routing` или строка в теле подписки.
+    final geoHours = parseGeoUpdateHours(
+      response.headers['routing-geo-update-interval'],
+    );
+    final routing =
+        parseRoutingProfile(response.headers['routing'], geoUpdateHours: geoHours) ??
+        parseRoutingBody(body, geoUpdateHours: geoHours);
     return _SubscriptionResult(
-      parseSubscription(utf8.decode(response.bodyBytes)),
+      parseSubscription(body),
       announce: _decodeHeaderValue(response.headers['announce']),
       title: _decodeHeaderValue(response.headers['profile-title']),
+      routing: routing,
     );
   }
 
@@ -363,7 +515,14 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     setState(() => _notice = null);
-    await _vpn.connect(server, killSwitch: _settings.killSwitch);
+    await _prepareGeoFor(server);
+    await _vpn.connect(
+      server,
+      killSwitch: _settings.killSwitch,
+      splitMode: _settings.splitMode,
+      splitApps: _settings.splitApps,
+      assetDir: _assetDirForSource(_sourceOf(server) ?? ''),
+    );
   }
 
   Future<void> _openAdd() async {
@@ -386,6 +545,8 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (_) => SettingsSheet(
         settings: _settings,
         coreVersion: _coreVersion,
+        geo: _ensureGeo,
+        sourceTitle: _providerTitle,
         onChanged: (next) {
           final reschedule =
               next.subscriptionRefreshMinutes !=
@@ -461,7 +622,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final best = [...candidates]
       ..sort((a, b) => (a.pingMs ?? 1 << 30).compareTo(b.pingMs ?? 1 << 30));
     setState(() => _selected = best.first);
-    await _vpn.switchTo(best.first, killSwitch: _settings.killSwitch);
+    await _prepareGeoFor(best.first);
+    await _vpn.switchTo(
+      best.first,
+      killSwitch: _settings.killSwitch,
+      splitMode: _settings.splitMode,
+      splitApps: _settings.splitApps,
+      assetDir: _assetDirForSource(_sourceOf(best.first) ?? ''),
+    );
   }
 
   /// Выбор сервера в списке. Если VPN уже подключён — переподключаемся на него.
@@ -469,7 +637,14 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_vpn.busy || _selected == server) return;
     setState(() => _selected = server);
     if (_vpn.connected) {
-      await _vpn.switchTo(server, killSwitch: _settings.killSwitch);
+      await _prepareGeoFor(server);
+      await _vpn.switchTo(
+        server,
+        killSwitch: _settings.killSwitch,
+        splitMode: _settings.splitMode,
+        splitApps: _settings.splitApps,
+        assetDir: _assetDirForSource(_sourceOf(server) ?? ''),
+      );
     }
   }
 
@@ -634,7 +809,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _showConfig(Server server) {
     final windows = defaultTargetPlatform == TargetPlatform.windows;
-    final config = tunnelConfig(server, windows: windows);
+    final config = tunnelConfig(
+      server,
+      windows: windows,
+      splitMode: _settings.splitMode,
+      splitApps: _settings.splitApps,
+    );
     final pretty = const JsonEncoder.withIndent('  ').convert(config);
     // Ссылка для переноса сервера в другое приложение (у балансера её нет).
     final link = serverLink(server);
@@ -989,7 +1169,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_search.trim().isNotEmpty && visible.isEmpty) {
       return const SizedBox.shrink();
     }
-    final subtitle = (error ?? announce)?.trim();
+    // Ошибка геофайлов важнее объявления: без них конфиг может не запуститься.
+    final geoError = _geoErrors[source];
+    final subtitle = (error ?? geoError ?? announce)?.trim();
     return Padding(
       key: ValueKey('provider:$source'),
       padding: const EdgeInsets.only(bottom: 14),
