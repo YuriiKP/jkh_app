@@ -56,6 +56,7 @@ class VpnController extends ChangeNotifier {
               server.name,
               config,
               assetDir: assetDir,
+              killSwitch: killSwitch,
             )
           : await _invoke('connect', {
               'name': server.name,
@@ -90,6 +91,14 @@ class VpnController extends ChangeNotifier {
       splitApps: splitApps,
       assetDir: assetDir,
     );
+  }
+
+  /// Снимает блокировку kill switch, оставшуюся после падения приложения.
+  Future<void> clearStaleBlock() async {
+    if (!_isWindows) return;
+    try {
+      await WindowsTunnel.instance.clearLeakBlock();
+    } catch (_) {}
   }
 
   Future<void> disconnect() async {

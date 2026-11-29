@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'models.dart';
 import 'vpn_errors.dart';
+import 'windows_firewall.dart';
 
 /// Запуск Xray-core на Windows через `xray.exe` (TUN + Wintun).
 ///
@@ -50,12 +51,19 @@ try {
   int _lastNetRx = 0;
   int _lastNetTx = 0;
 
+  final WindowsFirewall firewall = WindowsFirewall();
+  bool _killSwitch = false;
+
   Future<VpnStatus> connect(
     String name,
     Map<String, dynamic> config, {
     String? assetDir,
+    bool killSwitch = false,
   }) async {
+    _killSwitch = killSwitch;
     await disconnect();
+    // Блокировку от прошлого падения снимаем: сейчас начинаем заново.
+    await firewall.clear();
 
     final exe = _xrayPath();
     if (exe == null) {
@@ -108,6 +116,9 @@ try {
     await _stop();
     return _status = const VpnStatus();
   }
+
+  /// Снимает блокировку, оставшуюся от прошлого падения приложения.
+  Future<void> clearLeakBlock() => firewall.clear();
 
   Future<VpnStatus> status() async => _status;
 
@@ -195,13 +206,24 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
       _scriptProcess = process;
       _scriptExited = false;
       // Если Xray/скрипт завершится во время сеанса — показать ошибку.
-      process.exitCode.then((_) {
+      process.exitCode.then((_) async {
         _scriptExited = true;
-        if (_status.state == VpnState.connected) {
-          _status = VpnStatus(
-            state: VpnState.error,
-            error: 'Туннель Xray остановился.',
-          );
+        if (_status.state != VpnState.connected) return;
+        _status = VpnStatus(
+          state: VpnState.error,
+          error: 'Туннель Xray остановился.',
+        );
+        // Kill switch: без туннеля трафик пошёл бы мимо VPN, блокируем его.
+        if (_killSwitch) {
+          final blocked = await firewall.block();
+          if (blocked) {
+            _status = VpnStatus(
+              state: VpnState.error,
+              error: 'Туннель Xray остановился. '
+                  'Интернет заблокирован (kill switch) — отключите VPN, '
+                  'чтобы снять блокировку.',
+            );
+          }
         }
       });
       return true;
@@ -241,6 +263,7 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
   }
 
   Future<void> _stop() async {
+    await firewall.clear();
     final dir = _dir;
     final process = _scriptProcess;
     if (dir != null) {

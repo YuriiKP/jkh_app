@@ -276,6 +276,8 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _settings = settings);
     // Геофайлы провайдеров готовим в фоне: первый экран не ждёт диск/сеть.
     unawaited(_ensureGeo());
+    // Kill switch мог остаться включённым после падения прошлого запуска.
+    unawaited(_vpn.clearStaleBlock());
     widget.onThemeChanged?.call(settings.darkTheme);
     // Подписки, добавленные до обновления, продолжают ходить со своим прежним
     // HWID — иначе провайдер увидел бы новое устройство.
