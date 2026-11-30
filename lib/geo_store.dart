@@ -65,7 +65,7 @@ String _date(DateTime value) {
 }
 
 class GeoStore {
-  GeoStore._(this._root, this._download);
+  GeoStore._(this._root, this._download, this._now);
 
   static const _kKey = 'routingGeos';
   static const _kEnabled = 'routingEnabled';
@@ -79,6 +79,10 @@ class GeoStore {
 
   final Directory _root;
   final GeoDownloader _download;
+
+  /// Часы (подменяются в тестах проверки `Routing-Geo-Update-Interval`).
+  final DateTime Function() _now;
+
   final Map<String, _Entry> _entries = {};
   final Map<String, Future<GeoState>> _inflight = {};
   Future<void>? _loading;
@@ -93,18 +97,20 @@ class GeoStore {
     final store = GeoStore._(
       Directory('${base.path}${Platform.pathSeparator}geo'),
       _httpDownload,
+      DateTime.now,
     );
     await store.load();
     _instance = store;
     return store;
   }
 
-  /// Для тестов: свой каталог и свой загрузчик.
+  /// Для тестов: свой каталог, свой загрузчик и свои часы.
   static Future<GeoStore> openForTest(
     Directory root, {
     GeoDownloader? download,
+    DateTime Function()? now,
   }) async {
-    final store = GeoStore._(root, download ?? _httpDownload);
+    final store = GeoStore._(root, download ?? _httpDownload, now ?? DateTime.now);
     await store.load();
     return store;
   }
@@ -158,10 +164,19 @@ class GeoStore {
   GeoState stateFor(String source) {
     final entry = _entries[source];
     if (entry == null) return const GeoState();
+    final profile = entry.profile;
     final dir = _dirFor(source);
-    final ready = entry.lastUpdated != null && entry.enabled && _hasFiles(dir);
+    // Готовность — по факту успешной загрузки, а не по необязательному
+    // `LastUpdated` (он служит только для проверки новой версии).
+    final ready =
+        entry.updatedAt != null &&
+        entry.enabled &&
+        profile != null &&
+        profile.enabled &&
+        profile.hasBothGeos &&
+        _hasFiles(dir);
     return GeoState(
-      profile: entry.profile,
+      profile: profile,
       updatedAt: entry.updatedAt,
       error: entry.error,
       dir: ready ? dir.path : null,
@@ -171,10 +186,18 @@ class GeoStore {
 
   /// Каталог геофайлов для подключения (только если файлы готовы).
   ///
-  /// Сначала свой профиль подписки, затем общий из диплинка.
+  /// Сначала свой профиль подписки, затем общий из диплинка. Чужой каталог не
+  /// подставляем, если у подписки есть свой профиль (пусть и с ошибкой): его
+  /// категории могут отсутствовать в чужом наборе, и ядро не запустится.
   String? assetDirFor(String source) {
     if (!routingEnabled) return null;
-    return stateFor(source).dir ?? stateFor(globalKey).dir;
+    final own = profileFor(source);
+    // Провайдер прислал `routing: off` — своих геофайлов не даём вообще.
+    if (own != null && !own.enabled) return null;
+    final dir = stateFor(source).dir;
+    if (dir != null) return dir;
+    if (own != null) return null;
+    return stateFor(globalKey).dir;
   }
 
   /// Включает или выключает маршрутизацию провайдеров целиком.
@@ -216,6 +239,8 @@ class GeoStore {
         !_hasFiles(dir) ||
         // Прошлая попытка упала — пробуем снова при каждом применении.
         entry.error != null ||
+        // Провайдер просит проверять геофайлы раз в N часов.
+        _stale(profile, entry.updatedAt) ||
         (profile.lastUpdated != null &&
             profile.lastUpdated != entry.lastUpdated);
     if (!needDownload) {
@@ -254,7 +279,11 @@ class GeoStore {
       }
       if (!entry.value.enabled) continue;
       final dir = _dirFor(entry.key);
-      if (_hasFiles(dir) && entry.value.error == null) continue;
+      if (_hasFiles(dir) &&
+          entry.value.error == null &&
+          !_stale(profile, entry.value.updatedAt)) {
+        continue;
+      }
       tasks.add(
         _serialize(
           entry.key,
@@ -303,6 +332,13 @@ class GeoStore {
     }
   }
 
+  /// Файлы пора перекачать: провайдер задал период проверки в часах.
+  bool _stale(RoutingProfile profile, DateTime? updatedAt) {
+    final hours = profile.geoUpdateHours;
+    if (hours <= 0 || updatedAt == null) return false;
+    return _now().difference(updatedAt).inHours >= hours;
+  }
+
   Future<GeoState> _downloadGeos(
     String source,
     RoutingProfile profile,
@@ -330,7 +366,7 @@ class GeoStore {
         if (target.existsSync()) target.deleteSync();
         item.value.renameSync(target.path);
       }
-      entry.updatedAt = DateTime.now();
+      entry.updatedAt = _now();
       entry.lastUpdated = profile.lastUpdated;
       entry.error = null;
     } catch (e) {

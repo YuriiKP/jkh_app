@@ -214,4 +214,103 @@ void main() {
 
     expect(downloads, isEmpty);
   });
+
+  test('Routing-Geo-Update-Interval: устаревшие гео перекачиваются', () async {
+    const source = 'https://provider.example/sub/1';
+    var now = DateTime(2026, 1, 1, 12);
+    final store = await GeoStore.openForTest(
+      root,
+      download: fakeDownload,
+      now: () => now,
+    );
+    // Провайдер просит проверять геофайлы раз в сутки.
+    final periodic = RoutingProfile(
+      name: 'Smart Routes',
+      geoipUrl: 'https://example.com/geoip.dat',
+      geositeUrl: 'https://example.com/geosite.dat',
+      lastUpdated: 100,
+      geoUpdateHours: 24,
+    );
+    await store.applyProfile(source, periodic);
+    downloads = [];
+
+    // Через час — ещё свежие, ничего не качаем.
+    now = now.add(const Duration(hours: 1));
+    await store.applyProfile(source, periodic);
+    expect(downloads, isEmpty);
+
+    // Через сутки — перекачиваем, хотя LastUpdated не менялся.
+    now = now.add(const Duration(hours: 24));
+    final state = await store.applyProfile(source, periodic);
+    expect(downloads, hasLength(2));
+    expect(state.error, isNull);
+  });
+
+  test('syncMissing перекачивает устаревшие гео при запуске', () async {
+    const source = 'https://provider.example/sub/1';
+    var now = DateTime(2026, 1, 1, 12);
+    final store = await GeoStore.openForTest(
+      root,
+      download: fakeDownload,
+      now: () => now,
+    );
+    await store.applyProfile(
+      source,
+      RoutingProfile(
+        name: 'Smart Routes',
+        geoipUrl: 'https://example.com/geoip.dat',
+        geositeUrl: 'https://example.com/geosite.dat',
+        lastUpdated: 100,
+        geoUpdateHours: 6,
+      ),
+    );
+    downloads = [];
+    now = now.add(const Duration(hours: 7));
+
+    await store.syncMissing();
+
+    expect(downloads, hasLength(2), reason: 'период проверки истёк');
+  });
+
+  test('без LastUpdated скачанные геофайлы всё равно используются', () async {
+    final store = await GeoStore.openForTest(root, download: fakeDownload);
+    const source = 'https://provider.example/sub/1';
+    final state = await store.applyProfile(
+      source,
+      const RoutingProfile(
+        name: 'Без версии',
+        geoipUrl: 'https://example.com/geoip.dat',
+        geositeUrl: 'https://example.com/geosite.dat',
+      ),
+    );
+
+    expect(state.error, isNull);
+    expect(state.ready, isTrue, reason: 'файлы скачаны — каталог готов');
+    expect(state.dir, isNotNull);
+    expect(store.assetDirFor(source), state.dir);
+  });
+
+  test('routing: off выключает ранее скачанные геофайлы', () async {
+    final store = await GeoStore.openForTest(root, download: fakeDownload);
+    const source = 'https://provider.example/sub/1';
+    await store.applyProfile(source, profile(lastUpdated: 100));
+    expect(store.assetDirFor(source), isNotNull);
+
+    await store.applyProfile(source, const RoutingProfile(enabled: false));
+
+    expect(store.assetDirFor(source), isNull);
+    expect(store.stateFor(source).status, 'Отключено провайдером');
+  });
+
+  test('свой профиль с ошибкой не подменяется чужим общим', () async {
+    final store = await GeoStore.openForTest(root, download: fakeDownload);
+    const source = 'https://provider.example/sub/1';
+    await store.applyProfile(GeoStore.globalKey, profile());
+    expect(store.assetDirFor(source), isNotNull, reason: 'чужого профиля нет');
+
+    failUrl = 'https://example.com/geoip.dat';
+    await store.applyProfile(source, profile());
+
+    expect(store.assetDirFor(source), isNull);
+  });
 }

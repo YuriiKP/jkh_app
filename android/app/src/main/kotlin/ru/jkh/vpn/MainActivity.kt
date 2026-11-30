@@ -51,17 +51,19 @@ class MainActivity : FlutterActivity() {
                     "connect" -> {
                         val name = call.argument<String>("name") ?: ""
                         val configText = call.argument<String>("config") ?: "{}"
-                        val killSwitch = call.argument<Boolean>("killSwitch") ?: false
                         // Сплит-туннель: off / only (только выбранные) / except.
                         val splitMode = call.argument<String>("splitMode") ?: "off"
                         val splitApps = call.argument<List<String>>("splitApps") ?: emptyList()
+                        // Каталог геофайлов провайдера (XRAY_LOCATION_ASSET):
+                        // без него ядро не найдёт категории вроде geosite:torrent.
+                        val assetDir = call.argument<String>("assetDir") ?: ""
                         val options = try {
                             JSONObject()
                                 .put("name", name)
                                 .put("config", JSONObject(configText))
-                                .put("killSwitch", killSwitch)
                                 .put("splitMode", splitMode)
                                 .put("splitApps", JSONArray(splitApps))
+                                .put("assetDir", assetDir)
                         } catch (e: Exception) {
                             result.error("bad_config", "Некорректная конфигурация.", null)
                             return@setMethodCallHandler
@@ -72,6 +74,7 @@ class MainActivity : FlutterActivity() {
                             result.success(JkhVpnService.status())
                         } else {
                             pendingOptions = options
+                            JkhVpnService.resetError()
                             startActivityForResult(consent, REQUEST_VPN)
                             result.success(mapOf("state" to "connecting", "serverName" to name))
                         }
@@ -173,9 +176,14 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_VPN && resultCode == Activity.RESULT_OK) {
-            pendingOptions?.let { startTunnel(it) }
-            pendingOptions = null
+        if (requestCode != REQUEST_VPN) return
+        val options = pendingOptions
+        pendingOptions = null
+        if (resultCode == Activity.RESULT_OK) {
+            if (options != null) startTunnel(options)
+        } else {
+            // Отказ от разрешения VPN: иначе статус остался бы «connecting».
+            JkhVpnService.refuse("Подключение отменено: нет разрешения на VPN.")
         }
     }
 

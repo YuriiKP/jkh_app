@@ -1,7 +1,7 @@
 # Jkh — Xray VPN client for Android and Windows
 
 Desktop and mobile VPN client on Xray-core, written in Flutter: subscription
-import, automatic selection of the fastest server, kill switch, and a parchment
+import, automatic selection of the fastest server, and a parchment
 "old letter" interface.
 
 [Русская версия](README.md)
@@ -21,7 +21,7 @@ import, automatic selection of the fastest server, kill switch, and a parchment
 - **Export** a single server back to a URI (`vless://`, `trojan://`,
   `hysteria2://`, `vmess://`, `ss://`) to move it to another app.
 - Per-server **JSON config viewer**.
-- **Kill switch**, theme, refresh interval, provider management, update checks.
+- **Settings**: theme, refresh interval, provider management, update checks.
 - Signed update feed and a static download page.
 
 ## Platforms

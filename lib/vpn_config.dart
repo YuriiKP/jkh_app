@@ -9,6 +9,10 @@ import 'store.dart';
 const String kDns = '1.1.1.1';
 const int kMaxBalancerNodes = 24;
 
+/// Адреса TUN-интерфейса на Windows: Xray берёт первый, клиент — соседний.
+const String kTunV4 = '172.28.57.1/30';
+const String kTunV6 = 'fd56:5348:4152::1/64';
+
 const String _poolPrefix = 'jkh-pool-';
 const String _bestTag = 'jkh-best';
 const String _directTag = 'jkh-ru-direct';
@@ -19,11 +23,16 @@ const String _appDirectTag = 'jkh-app-direct';
 /// Xray v26 умеет `"process": ["app.exe"]` — совпадение по имени exe, полному
 /// пути или папке, и это работает для TUN-инбаунда: процесс определяется по
 /// адресу сокета. Android фильтрует приложения нативно, через VpnService.
+///
+/// [proxyIsBalancer] — тег выхода в конфиге является балансером (у профилей
+/// «Автовыбор»/«Торрент»): в правиле нужен `balancerTag`, а не `outboundTag`,
+/// иначе ядро не находит выход и рвёт соединение.
 List<Map<String, dynamic>> appRoutingRules(
   SplitMode mode,
   List<String> apps, {
   required String proxyTag,
   required String directTag,
+  bool proxyIsBalancer = false,
 }) {
   final process = _processNames(apps);
   if (mode == SplitMode.off || process.isEmpty) return const [];
@@ -39,7 +48,7 @@ List<Map<String, dynamic>> appRoutingRules(
       // Только отмеченные идут в туннель, всё остальное — напрямую. Правила
       // подписки ниже остаются, но до них дело не доходит.
       return [
-        {...select, 'outboundTag': proxyTag},
+        {...select, proxyIsBalancer ? 'balancerTag' : 'outboundTag': proxyTag},
         {'type': 'field', 'network': 'tcp,udp', 'outboundTag': directTag},
       ];
     case SplitMode.off:
@@ -70,26 +79,67 @@ String _proxyTag(Map<String, dynamic> config) {
         }
       }
     }
+    final rules = routing['rules'];
+    if (rules is List) {
+      final tags = _outboundTags(config);
+      // Последнее правило обычно catch-all — оно и задаёт выход подписки.
+      for (final rule in rules.reversed) {
+        if (rule is! Map) continue;
+        final balancer = rule['balancerTag'];
+        if (balancer is String && balancer.isNotEmpty) return balancer;
+        final outbound = rule['outboundTag'];
+        if (outbound is String && tags.contains(outbound)) return outbound;
+      }
+    }
   }
+  // Профиль без правил: первый настоящий выход, а не служебный direct/block.
   final outbounds = config['outbounds'];
   if (outbounds is List) {
     for (final outbound in outbounds) {
+      if (outbound is! Map || outbound['tag'] == null) continue;
+      final protocol = '${outbound['protocol']}';
+      if (protocol == 'freedom' || protocol == 'blackhole') continue;
+      return '${outbound['tag']}';
+    }
+    for (final outbound in outbounds) {
       if (outbound is Map && outbound['tag'] != null) {
-        if (outboundEndpoint(outbound) != null) return '${outbound['tag']}';
+        return '${outbound['tag']}';
       }
     }
   }
   return 'node';
 }
 
+/// Теги всех outbound'ов профиля: правило должно ссылаться на существующий.
+Set<String> _outboundTags(Map<String, dynamic> config) {
+  final outbounds = config['outbounds'];
+  if (outbounds is! List) return const {};
+  return {
+    for (final outbound in outbounds)
+      if (outbound is Map && outbound['tag'] != null) '${outbound['tag']}',
+  };
+}
+
 bool isBalancer(Server server) => server.profile != null;
+
+/// Тег в `routing.balancers` — правило должно ссылаться на него `balancerTag`.
+bool _isBalancerTag(Map<String, dynamic> config, String tag) {
+  final routing = config['routing'];
+  if (routing is! Map) return false;
+  final balancers = routing['balancers'];
+  if (balancers is! List) return false;
+  for (final balancer in balancers) {
+    if (balancer is Map && '${balancer['tag']}' == tag) return true;
+  }
+  return false;
+}
 
 Map<String, dynamic> baseTunnelConfig({required bool windows}) {
   final settings = <String, dynamic>{'name': 'Jkh', 'mtu': 1500};
   if (windows) {
     settings.addAll({
       'desc': 'Jkh VPN',
-      'gateway': ['172.28.57.1/30', 'fd56:5348:4152::1/64'],
+      'gateway': [kTunV4, kTunV6],
       'dns': [kDns],
       'autoSystemRoutingTable': ['0.0.0.0/0', '::/0'],
       'autoSystemWfpBlockLeak': ['dns', 'misconfigtun'],
@@ -200,12 +250,14 @@ void _applySplitRouting(
   final existing = List<dynamic>.from(
     routing['rules'] as List? ?? const <dynamic>[],
   );
+  final proxyTag = _proxyTag(config);
   routing['rules'] = [
     ...appRoutingRules(
       mode,
       apps,
-      proxyTag: _proxyTag(config),
+      proxyTag: proxyTag,
       directTag: _appDirectTag,
+      proxyIsBalancer: _isBalancerTag(config, proxyTag),
     ),
     ...existing,
   ];

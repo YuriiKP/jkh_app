@@ -54,7 +54,10 @@ void main() {
   testWidgets('смена темы в списке переключает палитру', (tester) async {
     await openSettings(tester);
 
-    await tester.tap(find.text('Тёмная'));
+    final themeValue = find.text('Тёмная');
+    await tester.ensureVisible(themeValue);
+    await tester.pumpAndSettle();
+    await tester.tap(themeValue);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Светлая').last);
     await tester.pumpAndSettle();

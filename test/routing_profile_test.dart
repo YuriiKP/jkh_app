@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:jkh_app/parser.dart';
 import 'package:jkh_app/routing_profile.dart';
 
 /// Профиль маршрутизации понимаем в любом формате: Happ и Incy присылают его
@@ -76,6 +77,32 @@ void main() {
     expect(parseGeoUpdateHours('99999'), 0);
     expect(parseGeoUpdateHours(null), 0);
     expect(parseGeoUpdateHours('abc'), 0);
+  });
+
+  test('числовой LastUpdated не теряется', () {
+    const numeric =
+        '{"Name":"Smart Routes","Geoipurl":"https://example.com/geoip.dat",'
+        '"Geositeurl":"https://example.com/geosite.dat","LastUpdated":1795983828}';
+    final profile = parseRoutingProfile(
+      'happ://routing/onadd/${base64Encode(utf8.encode(numeric))}',
+    );
+    expect(profile?.lastUpdated, 1795983828);
+  });
+
+  test('периодичность обновления гео из тела подписки', () {
+    expect(parseGeoIntervalBody('#routing-geo-update-interval: 12'), 12);
+    expect(parseGeoIntervalBody('routing-geo-update-interval=3'), 3);
+    expect(parseGeoIntervalBody('vless://uuid@server:443'), 0);
+  });
+
+  test('профиль находится в base64-теле подписки', () {
+    final source = 'vless://uuid@server1:443?security=tls#Server1\n'
+        'happ://routing/onadd/$payload\n';
+    final body = base64Encode(utf8.encode(source));
+
+    expect(parseRoutingBody(body), isNull, reason: 'без разворачивания не видно');
+    final profile = parseRoutingBody(subscriptionText(body));
+    expect(profile?.name, 'Smart Routes');
   });
 
   test('профиль переживает сохранение и чтение', () {

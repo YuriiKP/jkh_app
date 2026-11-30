@@ -148,13 +148,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 value: _s.automatic,
                 onChanged: (v) => _apply(_s.copyWith(automatic: v)),
               ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Kill switch'),
-                subtitle: const Text('Блокировать интернет при обрыве VPN'),
-                value: _s.killSwitch,
-                onChanged: (v) => _apply(_s.copyWith(killSwitch: v)),
-              ),
               if (widget.geo != null)
                 ListTile(
                   contentPadding: EdgeInsets.zero,

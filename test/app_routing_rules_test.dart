@@ -116,6 +116,47 @@ void main() {
     );
   });
 
+  test('балансерный профиль: правило ссылается на балансер, а не на выход', () {
+    const profile = '''
+    {
+      "remarks": "🇳🇱 Автовыбор",
+      "routing": {"rules": [], "balancers": [
+        {"tag": "AutoSelect", "selector": ["proxy"], "strategy": {"type": "leastPing"}}
+      ]},
+      "outbounds": [
+        {"protocol": "vless", "tag": "proxy", "settings": {"vnext": [
+          {"address": "nl.example.com", "port": 443, "users": [{"id": "u"}]}
+        ]}},
+        {"protocol": "freedom", "tag": "direct"}
+      ]
+    }''';
+    final server = single(profile);
+    expect(server.isBalancer, isTrue, reason: 'у профиля есть балансер');
+
+    final config = configFor(server, SplitMode.only, const [telegram]);
+    final rules = (config['routing'] as Map)['rules'] as List;
+    final first = rules.first as Map;
+    // Xray не ищет балансер по outboundTag: соединение рвётся без ошибки.
+    expect(first['balancerTag'], 'AutoSelect');
+    expect(first.containsKey('outboundTag'), isFalse);
+
+    final except = configFor(server, SplitMode.except, const [telegram]);
+    final exceptRules = (except['routing'] as Map)['rules'] as List;
+    expect((exceptRules.first as Map)['outboundTag'], 'jkh-app-direct');
+  });
+
+  test('правило для балансера можно собрать напрямую', () {
+    final rules = appRoutingRules(
+      SplitMode.only,
+      const [telegram],
+      proxyTag: 'AutoSelect',
+      directTag: 'app-direct',
+      proxyIsBalancer: true,
+    );
+    expect(rules.first['balancerTag'], 'AutoSelect');
+    expect(rules.first.containsKey('outboundTag'), isFalse);
+  });
+
   test('на Android правила процессов в конфиг не попадают', () {
     final server = single(
       'vless://11111111-1111-1111-1111-111111111111@de.example.com:443'

@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'models.dart';
 import 'vpn_errors.dart';
-import 'windows_firewall.dart';
 
 /// Запуск Xray-core на Windows через `xray.exe` (TUN + Wintun).
 ///
@@ -51,27 +50,29 @@ try {
   int _lastNetRx = 0;
   int _lastNetTx = 0;
 
-  final WindowsFirewall firewall = WindowsFirewall();
-  bool _killSwitch = false;
+  /// Идёт штатная остановка: выход процесса туннеля — не авария.
+  bool _stopping = false;
 
   Future<VpnStatus> connect(
     String name,
     Map<String, dynamic> config, {
     String? assetDir,
-    bool killSwitch = false,
   }) async {
-    _killSwitch = killSwitch;
-    await disconnect();
-    // Блокировку от прошлого падения снимаем: сейчас начинаем заново.
-    await firewall.clear();
+    // «connecting» ставим до первых await: опрос состояния (раз в 1,1 с)
+    // иначе успевает увидеть старый «idle» и бейдж мигает «VPN выключен».
+    _status = VpnStatus(state: VpnState.connecting, serverName: name);
 
     final exe = _xrayPath();
     if (exe == null) {
+      await _stop();
       return _status = VpnStatus(
         state: VpnState.error,
         error: 'В сборке отсутствует Xray (xray.exe).',
       );
     }
+
+    // Прошлый туннель останавливаем, чтобы не осталось двух ядер разом.
+    await _stop();
 
     final dir = await Directory.systemTemp.createTemp('jkh-tunnel-');
     _dir = dir;
@@ -81,8 +82,6 @@ try {
     final scriptPath = '${dir.path}\\tunnel.ps1';
     await File(configPath).writeAsString(jsonEncode(config));
     await File(scriptPath).writeAsString(_script);
-
-    _status = VpnStatus(state: VpnState.connecting, serverName: name);
 
     if (!await _launch(
       exe,
@@ -116,9 +115,6 @@ try {
     await _stop();
     return _status = const VpnStatus();
   }
-
-  /// Снимает блокировку, оставшуюся от прошлого падения приложения.
-  Future<void> clearLeakBlock() => firewall.clear();
 
   Future<VpnStatus> status() async => _status;
 
@@ -208,23 +204,13 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
       // Если Xray/скрипт завершится во время сеанса — показать ошибку.
       process.exitCode.then((_) async {
         _scriptExited = true;
+        // Штатное отключение само разберётся со статусом.
+        if (_stopping) return;
         if (_status.state != VpnState.connected) return;
         _status = VpnStatus(
           state: VpnState.error,
           error: 'Туннель Xray остановился.',
         );
-        // Kill switch: без туннеля трафик пошёл бы мимо VPN, блокируем его.
-        if (_killSwitch) {
-          final blocked = await firewall.block();
-          if (blocked) {
-            _status = VpnStatus(
-              state: VpnState.error,
-              error: 'Туннель Xray остановился. '
-                  'Интернет заблокирован (kill switch) — отключите VPN, '
-                  'чтобы снять блокировку.',
-            );
-          }
-        }
       });
       return true;
     } catch (_) {
@@ -255,36 +241,43 @@ if ($ad) { $s = Get-NetAdapterStatistics -Name $ad.Name; $rx = $s.ReceivedBytes;
         for (final line in text.split('\n')) {
           final index = line.indexOf('Failed to start');
           if (index < 0) continue;
-          return explainCoreError(line.substring(index + 'Failed to start:'.length).trim());
+          return explainCoreError(
+            line.substring(index + 'Failed to start:'.length).trim(),
+          );
         }
       } catch (_) {}
     }
     return null;
   }
 
+  /// Останавливает туннель.
   Future<void> _stop() async {
-    await firewall.clear();
-    final dir = _dir;
-    final process = _scriptProcess;
-    if (dir != null) {
-      try {
-        await File('${dir.path}\\stop').writeAsString('');
-      } catch (_) {}
-    }
-    if (process != null) {
-      try {
-        await process.exitCode.timeout(const Duration(seconds: 4));
-      } catch (_) {
+    _stopping = true;
+    try {
+      final dir = _dir;
+      final process = _scriptProcess;
+      if (dir != null) {
         try {
-          process.kill();
+          await File('${dir.path}\\stop').writeAsString('');
         } catch (_) {}
       }
+      if (process != null) {
+        try {
+          await process.exitCode.timeout(const Duration(seconds: 4));
+        } catch (_) {
+          try {
+            process.kill();
+          } catch (_) {}
+        }
+      }
+      try {
+        await dir?.delete(recursive: true);
+      } catch (_) {}
+      _scriptProcess = null;
+      _dir = null;
+    } finally {
+      _stopping = false;
     }
-    try {
-      await dir?.delete(recursive: true);
-    } catch (_) {}
-    _scriptProcess = null;
-    _dir = null;
   }
 
   /// Каталог геофайлов для Xray: копия рядом с exe может быть доступна только

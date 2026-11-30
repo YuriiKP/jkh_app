@@ -15,6 +15,12 @@ import 'windows_tunnel.dart';
 /// На Android управляет [MethodChannel] `ru.jkh.vpn/native` (JkhVpnService +
 /// libXray), на Windows — [WindowsTunnel] (xray.exe). На остальных платформах
 /// возвращает `unsupported`.
+///
+/// [debugWindowsVpn] подменяется в тестах: на хосте Windows иначе всегда
+/// выбирался бы [WindowsTunnel] и Android-ветку канала нельзя было проверить.
+@visibleForTesting
+bool? debugWindowsVpn;
+
 class VpnController extends ChangeNotifier {
   static const _channel = MethodChannel('ru.jkh.vpn/native');
 
@@ -24,15 +30,15 @@ class VpnController extends ChangeNotifier {
   Server? selected;
 
   bool get connected => _status.state == VpnState.connected;
+
   bool get busy =>
       _status.state == VpnState.connecting ||
       _status.state == VpnState.disconnecting;
 
-  bool get _isWindows => !kIsWeb && Platform.isWindows;
+  bool get _isWindows => debugWindowsVpn ?? (!kIsWeb && Platform.isWindows);
 
   Future<void> connect(
     Server server, {
-    bool killSwitch = false,
     SplitMode splitMode = SplitMode.off,
     List<String> splitApps = const [],
     String? assetDir,
@@ -56,12 +62,10 @@ class VpnController extends ChangeNotifier {
               server.name,
               config,
               assetDir: assetDir,
-              killSwitch: killSwitch,
             )
           : await _invoke('connect', {
               'name': server.name,
               'config': jsonEncode(config),
-              'killSwitch': killSwitch,
               'splitMode': splitMode.name,
               'splitApps': splitApps,
               'assetDir': ?assetDir,
@@ -76,7 +80,6 @@ class VpnController extends ChangeNotifier {
   /// сначала отключает его (нативный `connect` не умеет менять сервер на ходу).
   Future<void> switchTo(
     Server server, {
-    bool killSwitch = false,
     SplitMode splitMode = SplitMode.off,
     List<String> splitApps = const [],
     String? assetDir,
@@ -86,19 +89,10 @@ class VpnController extends ChangeNotifier {
     if (connected) await disconnect();
     await connect(
       server,
-      killSwitch: killSwitch,
       splitMode: splitMode,
       splitApps: splitApps,
       assetDir: assetDir,
     );
-  }
-
-  /// Снимает блокировку kill switch, оставшуюся после падения приложения.
-  Future<void> clearStaleBlock() async {
-    if (!_isWindows) return;
-    try {
-      await WindowsTunnel.instance.clearLeakBlock();
-    } catch (_) {}
   }
 
   Future<void> disconnect() async {
@@ -122,6 +116,18 @@ class VpnController extends ChangeNotifier {
     final next = _isWindows
         ? await WindowsTunnel.instance.status()
         : await _invoke('status');
+    // Пока идёт переход, нативная часть ещё отдаёт прошлое состояние: при
+    // подключении — «idle» (Windows запускает ядро, Android ждёт разрешения),
+    // при отключении — «connected». Такие ответы не принимаем: иначе интерфейс
+    // мигает «VPN выключен»/«VPN подключён» посреди перехода. Ошибку от
+    // нативной части принимаем всегда.
+    final stale =
+        (_status.state == VpnState.connecting &&
+            next.state == VpnState.idle &&
+            next.error == null) ||
+        (_status.state == VpnState.disconnecting &&
+            next.state == VpnState.connected);
+    if (stale) return;
     if (next.state != _status.state || next.serverName != _status.serverName) {
       _status = next;
       notifyListeners();
@@ -175,8 +181,6 @@ class VpnController extends ChangeNotifier {
     if (e is PlatformException) {
       return explainCoreError(e.message ?? 'Ошибка VPN.');
     }
-    return explainCoreError(
-      e.toString().replaceFirst('Exception: ', ''),
-    );
+    return explainCoreError(e.toString().replaceFirst('Exception: ', ''));
   }
 }

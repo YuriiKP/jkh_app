@@ -128,6 +128,16 @@ int parseGeoUpdateHours(String? value) {
   return hours;
 }
 
+/// Периодичность из строки тела подписки: `#routing-geo-update-interval: 24`
+/// (документация Happ/Incy допускает маркер и без заголовка).
+int parseGeoIntervalBody(String body) {
+  final match = RegExp(
+    r'routing-geo-update-interval\s*[:=]\s*(\d{1,4})',
+    caseSensitive: false,
+  ).firstMatch(body);
+  return parseGeoUpdateHours(match?.group(1));
+}
+
 Map<String, dynamic>? _decodePayload(String payload) {
   final cleaned = payload.replaceAll(RegExp(r'\s'), '');
   if (cleaned.isEmpty) return null;
@@ -164,8 +174,17 @@ RoutingProfile _fromJson(
   }
 
   int? number(List<String> keys) {
-    final value = text(keys);
-    return int.tryParse(value);
+    for (final key in keys) {
+      for (final entry in json.entries) {
+        if (entry.key.toLowerCase() != key.toLowerCase()) continue;
+        final value = entry.value;
+        // Панели кладут LastUpdated и строкой, и числом — принимаем оба.
+        if (value is num) return value.toInt();
+        if (value is String) return int.tryParse(value.trim());
+        return null;
+      }
+    }
+    return null;
   }
 
   return RoutingProfile(

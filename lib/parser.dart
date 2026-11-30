@@ -77,6 +77,23 @@ String? importPayload(String input) {
   return value;
 }
 
+/// Текст подписки в развёрнутом виде.
+///
+/// Если провайдер отдаёт список ссылок в base64, профиль маршрутизации и
+/// интервал геофайлов лежат внутри этой base64 — поэтому тело декодируется тем
+/// же правилом, что и в [parseSubscription].
+String subscriptionText(String input) {
+  final text = input.trim();
+  if (text.isEmpty) return text;
+  final structured = RegExp(r'^[\[{]').hasMatch(text);
+  if (structured || text.contains('://')) return text;
+  try {
+    return _base64(text).trim().replaceFirst('\uFEFF', '');
+  } catch (_) {
+    return text;
+  }
+}
+
 /// Разбирает текст подписки в список серверов.
 List<Server> parseSubscription(String input) {
   if (input.length > _maxText) {

@@ -82,6 +82,8 @@ class _WindowsAppRoutingDialogState extends State<WindowsAppRoutingDialog> {
   Widget build(BuildContext context) {
     final muted =
         Theme.of(context).textTheme.bodySmall?.color ?? Palette.textMuted;
+    // С открытой клавиатурой список приложений должен остаться видимым.
+    final typing = MediaQuery.of(context).viewInsets.bottom > 0;
     return AlertDialog(
       backgroundColor: cardColor(context),
       title: const Text('Маршрутизация приложений'),
@@ -91,21 +93,23 @@ class _WindowsAppRoutingDialogState extends State<WindowsAppRoutingDialog> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _modeTile(
-              SplitMode.off,
-              'Все приложения',
-              'Весь трафик идёт через VPN',
-            ),
-            _modeTile(
-              SplitMode.only,
-              'Только выбранные',
-              'Через VPN идут только отмеченные приложения',
-            ),
-            _modeTile(
-              SplitMode.except,
-              'Все, кроме выбранных',
-              'Отмеченные приложения ходят мимо VPN',
-            ),
+            if (!typing) ...[
+              _modeTile(
+                SplitMode.off,
+                'Все приложения',
+                'Весь трафик идёт через VPN',
+              ),
+              _modeTile(
+                SplitMode.only,
+                'Только выбранные',
+                'Через VPN идут только отмеченные приложения',
+              ),
+              _modeTile(
+                SplitMode.except,
+                'Все, кроме выбранных',
+                'Отмеченные приложения ходят мимо VPN',
+              ),
+            ],
             const SizedBox(height: 8),
             Row(
               children: [

@@ -12,7 +12,6 @@ class _FakeVpnController extends VpnController {
   final List<String> calls = [];
   bool connectedValue = false;
   bool busyValue = false;
-  bool? lastKillSwitch;
   SplitMode? lastSplitMode;
   List<String>? lastSplitApps;
 
@@ -25,13 +24,11 @@ class _FakeVpnController extends VpnController {
   @override
   Future<void> connect(
     Server server, {
-    bool killSwitch = false,
     SplitMode splitMode = SplitMode.off,
     List<String> splitApps = const [],
     String? assetDir,
   }) async {
     calls.add('connect:${server.name}');
-    lastKillSwitch = killSwitch;
     lastSplitMode = splitMode;
     lastSplitApps = splitApps;
     connectedValue = true;
@@ -46,18 +43,20 @@ class _FakeVpnController extends VpnController {
 }
 
 void main() {
-  test('переключение с сервера A на B: сначала отключение, затем подключение', () async {
-    final vpn = _FakeVpnController();
-    final a = _server('A');
-    final b = _server('B');
-    vpn.selected = a;
-    vpn.connectedValue = true;
+  test(
+    'переключение с сервера A на B: сначала отключение, затем подключение',
+    () async {
+      final vpn = _FakeVpnController();
+      final a = _server('A');
+      final b = _server('B');
+      vpn.selected = a;
+      vpn.connectedValue = true;
 
-    await vpn.switchTo(b, killSwitch: true);
+      await vpn.switchTo(b);
 
-    expect(vpn.calls, ['disconnect', 'connect:B']);
-    expect(vpn.lastKillSwitch, isTrue);
-  });
+      expect(vpn.calls, ['disconnect', 'connect:B']);
+    },
+  );
 
   test('когда VPN выключен, switchTo просто подключается', () async {
     final vpn = _FakeVpnController();

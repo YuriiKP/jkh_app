@@ -115,6 +115,23 @@ class JkhVpnService : VpnService() {
             }
         }
 
+        /// Перед системным запросом разрешения на VPN: прошлую ошибку не
+        /// показываем, иначе опрос статуса вернёт её во время диалога.
+        @Synchronized
+        fun resetError() {
+            if (state == "idle") lastError = null
+        }
+
+        /// Пользователь отклонил системный запрос разрешения на VPN. Без этого
+        /// статус навсегда остался бы «connecting», а кнопка — заблокированной.
+        @Synchronized
+        fun refuse(reason: String) {
+            state = "idle"
+            lastError = reason
+            onConnect = null
+            pending = null
+        }
+
         @Synchronized
         private fun finishStart(error: String?) {
             if (state != "disconnecting") state = if (error == null) "connected" else "idle"
@@ -196,40 +213,40 @@ class JkhVpnService : VpnService() {
                 .addDnsServer(DNS)
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
-            // Kill switch: блокировать трафик, который не идёт через VPN,
-            // чтобы при обрыве не утёк реальный IP.
-            if (options.optBoolean("killSwitch")) {
-                builder.setBlocking(true)
-            }
             // Маршрутизация отдельных приложений. В режиме «только выбранные»
-            // список разрешённых нельзя смешивать с запрещёнными, поэтому себя
-            // исключаем лишь в остальных режимах.
+            // разрешающий список смешивать с запрещающим нельзя, а трафику
+            // самого Xray нужен обход туннеля (не все его сокеты protect()-нуты,
+            // иначе получился бы цикл TUN→Xray→TUN). Поэтому запрещаем всем,
+            // кроме выбранных: выбранные идут через VPN, остальные (включая
+            // наш процесс) — напрямую.
             val splitMode = options.optString("splitMode", "off")
             val splitApps = options.optJSONArray("splitApps") ?: JSONArray()
+            // Только Android-приложения; наш собственный пакет исключаем всегда.
             val selected = (0 until splitApps.length())
                 .map { splitApps.optString(it) }
                 .filter { it.isNotEmpty() && it != packageName }
+            try {
+                builder.addDisallowedApplication(packageName)
+            } catch (e: PackageManager.NameNotFoundException) {
+                throw IOException("Не удалось настроить сеть Jkh.")
+            }
             if (splitMode == "only" && selected.isNotEmpty()) {
-                for (pkg in selected) {
+                val allow = selected.toSet()
+                for (app in packageManager.getInstalledApplications(0)) {
+                    val pkg = app.packageName
+                    if (pkg == packageName || pkg in allow) continue
                     try {
-                        builder.addAllowedApplication(pkg)
+                        builder.addDisallowedApplication(pkg)
                     } catch (e: PackageManager.NameNotFoundException) {
                         // Приложение удалили — просто пропускаем.
                     }
                 }
-            } else {
-                try {
-                    builder.addDisallowedApplication(packageName)
-                } catch (e: PackageManager.NameNotFoundException) {
-                    throw IOException("Не удалось настроить сеть Jkh.")
-                }
-                if (splitMode == "except") {
-                    for (pkg in selected) {
-                        try {
-                            builder.addDisallowedApplication(pkg)
-                        } catch (e: PackageManager.NameNotFoundException) {
-                            // Приложение удалили — просто пропускаем.
-                        }
+            } else if (splitMode == "except") {
+                for (pkg in selected) {
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        // Приложение удалили — просто пропускаем.
                     }
                 }
             }
@@ -278,8 +295,9 @@ class JkhVpnService : VpnService() {
                 .notify(NOTIFICATION_ID, buildNotification(null))
             startTicker()
         } catch (e: Exception) {
+            val reason = e.message ?: "Не удалось запустить Xray на Android."
             cleanup()
-            finishStart(e.message ?: "Не удалось запустить Xray на Android.")
+            finishStart(reason)
             stopSelf()
         }
     }

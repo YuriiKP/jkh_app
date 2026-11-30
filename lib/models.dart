@@ -78,8 +78,7 @@ class Server {
 
   /// Есть настоящий адрес: на заглушках провайдера (`0.0.0.0`, `::`) не
   /// подключиться, поэтому такие строки не выбираются автоматически.
-  bool get hasEndpoint =>
-      host != null && host != '0.0.0.0' && host != '::';
+  bool get hasEndpoint => host != null && host != '0.0.0.0' && host != '::';
 
   bool get isBalancer {
     final p = profile;

@@ -16,6 +16,7 @@ import 'paper.dart';
 import 'parser.dart';
 import 'ping.dart';
 import 'geo_store.dart';
+import 'provider_traffic.dart';
 import 'routing_profile.dart';
 import 'server_info.dart';
 import 'server_link.dart';
@@ -38,11 +39,16 @@ class _SubscriptionResult {
 
   /// Профиль маршрутизации (Happ/Incy) со ссылками на геофайлы провайдера.
   final RoutingProfile? routing;
+
+  /// Израсходованный трафик и лимит из `Subscription-Userinfo`.
+  final TrafficInfo? traffic;
+
   const _SubscriptionResult(
     this.servers, {
     this.announce,
     this.title,
     this.routing,
+    this.traffic,
   });
 }
 
@@ -88,23 +94,40 @@ String? sourceOrigin(String source) {
       '${uri.hasPort ? ':${uri.port}' : ''}';
 }
 
+/// HTTP-клиент подписки: подменяется в тестах, чтобы проверить заголовки
+/// провайдера (трафик, маршрутизация) без реальной сети.
+@visibleForTesting
+http.Client? debugSubscriptionClient;
+
 /// Какой сервер считать выбранным после обновления списка.
 ///
 /// 1. Если сервер ещё есть в подписке — берём его свежий экземпляр (иначе
 ///    подсветка выбранной строки терялась после каждого обновления).
 /// 2. Если сервера больше нет, но туннель поднят — оставляем прежний: иначе
 ///    кнопка «Отключиться» станет недоступной.
-/// 3. Иначе — первая строка с настоящим адресом.
+/// 3. Если выбора ещё нет — восстанавливаем сохранённый ключ (последний
+///    выбранный сервер переживает перезапуск приложения).
+/// 4. Иначе — первая строка с настоящим адресом.
 Server? nextSelection(
   List<Server> servers,
   Server? current, {
   required bool connected,
+  String? savedKey,
 }) {
-  if (current != null) {
+  var target = current;
+  if (target == null && savedKey != null) {
     for (final server in servers) {
-      if (server.key == current.key) return server;
+      if (server.key == savedKey) {
+        target = server;
+        break;
+      }
     }
-    if (connected) return current;
+  }
+  if (target != null) {
+    for (final server in servers) {
+      if (server.key == target.key) return server;
+    }
+    if (connected) return target;
   } else if (connected) {
     return null;
   }
@@ -150,9 +173,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<GeoStore?>? _geoFuture;
   final Map<String, String> _geoErrors = {};
 
+  /// Трафик провайдера из заголовка подписки (used/total/expire).
+  final Map<String, TrafficInfo> _traffic = {};
+
   String _search = '';
   final Map<String, bool> _collapsed = {};
-  final Map<String, bool> _providerCollapsed = {};
   Server? _selected;
   bool _loading = true;
   String? _notice;
@@ -241,7 +266,9 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _applyRoutingLink(RoutingDeepLink link) async {
     final geo = await _ensureGeo();
     if (geo == null) {
-      if (mounted) setState(() => _notice = 'Не удалось открыть хранилище гео.');
+      if (mounted) {
+        setState(() => _notice = 'Не удалось открыть хранилище гео.');
+      }
       return;
     }
     if (link.off) {
@@ -276,8 +303,6 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _settings = settings);
     // Геофайлы провайдеров готовим в фоне: первый экран не ждёт диск/сеть.
     unawaited(_ensureGeo());
-    // Kill switch мог остаться включённым после падения прошлого запуска.
-    unawaited(_vpn.clearStaleBlock());
     widget.onThemeChanged?.call(settings.darkTheme);
     // Подписки, добавленные до обновления, продолжают ходить со своим прежним
     // HWID — иначе провайдер увидел бы новое устройство.
@@ -308,16 +333,24 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _refresh() async {
-    setState(() => _loading = true);
+    // Блоки провайдеров видны сразу, у каждого свой кружок обновления —
+    // поэтому ставим `_refreshing` на все подписки до первой загрузки.
+    setState(() {
+      _loading = true;
+      _refreshing.addAll(_settings.sources);
+    });
     _pruneRemovedSources();
     for (final source in _settings.sources) {
       await _loadSource(source);
+      if (!mounted) return;
+      // Серверы подписки показываем сразу: остальные ещё грузятся.
+      setState(() {
+        _refreshing.remove(source);
+        _rebuildServers();
+      });
     }
     if (!mounted) return;
-    setState(() {
-      _loading = false;
-      _rebuildServers();
-    });
+    setState(() => _loading = false);
   }
 
   /// Обновляет одну подписку — кнопка в шапке блока провайдера.
@@ -339,6 +372,12 @@ class _HomeScreenState extends State<HomeScreen> {
       _lastGood[source] = result.servers;
       _titles[source] = result.title;
       _announces[source] = result.announce;
+      final traffic = result.traffic;
+      if (traffic == null || !traffic.hasData) {
+        _traffic.remove(source);
+      } else {
+        _traffic[source] = traffic;
+      }
       _sourceErrors.remove(source);
       // Геофайлы провайдера качаем в фоне: без них конфиг может не запуститься.
       unawaited(_syncGeo(source, result.routing));
@@ -352,10 +391,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return _geoFuture ??= () async {
       try {
         final store = await GeoStore.instance();
-        await store.prune({
-          ..._settings.sources,
-          GeoStore.globalKey,
-        });
+        await store.prune({..._settings.sources, GeoStore.globalKey});
         _geo = store;
         // Докачиваем геофайлы, которых нет (например, после сбоя или удаления).
         unawaited(store.syncMissing());
@@ -431,7 +467,36 @@ class _HomeScreenState extends State<HomeScreen> {
   void _rebuildServers() {
     final all = [for (final source in _settings.sources) ...?_lastGood[source]];
     _servers = all;
-    _selected = nextSelection(all, _selected, connected: _vpn.connected);
+    // После перезапуска подсветка и кнопка «Подключиться» должны стоять на
+    // последнем выбранном сервере, а не на первой строке списка.
+    _selected = nextSelection(
+      all,
+      _selected,
+      connected: _vpn.connected,
+      savedKey: _settings.selectedServerKey,
+    );
+  }
+
+  /// Запоминает выбранный сервер для следующего запуска приложения.
+  Future<void> _rememberSelection(Server? server) async {
+    final key = server?.key;
+    if (key == null || key == _settings.selectedServerKey) return;
+    final next = _settings.copyWith(selectedServerKey: key);
+    if (mounted) setState(() => _settings = next);
+    await _store.save(next);
+  }
+
+  /// Сворачивает/разворачивает блок провайдера и сохраняет это состояние.
+  Future<void> _setProviderCollapsed(String source, bool collapsed) async {
+    final next = _settings.collapsedProviders.toSet();
+    if (collapsed) {
+      next.add(source);
+    } else {
+      next.remove(source);
+    }
+    final settings = _settings.copyWith(collapsedProviders: next.toList());
+    setState(() => _settings = settings);
+    await _store.save(settings);
   }
 
   void _forgetSource(String source) {
@@ -439,17 +504,45 @@ class _HomeScreenState extends State<HomeScreen> {
     _titles.remove(source);
     _announces.remove(source);
     _sourceErrors.remove(source);
-    _providerCollapsed.remove(source);
+    _traffic.remove(source);
+    _geoErrors.remove(source);
     _refreshing.remove(source);
+    // Геофайлы и запись о профиле удалённой подписки больше не нужны.
+    final geo = _geo;
+    if (geo != null) unawaited(geo.forget(source));
+    if (_settings.collapsedProviders.contains(source)) {
+      final next = _settings.copyWith(
+        collapsedProviders: _settings.collapsedProviders
+            .where((item) => item != source)
+            .toList(),
+      );
+      _settings = next;
+      _store.save(next);
+    }
   }
 
   void _pruneRemovedSources() {
-    final known = <String>{..._lastGood.keys, ..._titles.keys, ..._announces.keys};
+    final known = <String>{
+      ..._lastGood.keys,
+      ..._titles.keys,
+      ..._announces.keys,
+    };
     for (final source in known) {
       if (!_settings.sources.contains(source)) _forgetSource(source);
     }
     _sourceErrors.removeWhere((s, _) => !_settings.sources.contains(s));
-    _providerCollapsed.removeWhere((s, _) => !_settings.sources.contains(s));
+    final stale = _settings.collapsedProviders
+        .where((s) => !_settings.sources.contains(s))
+        .toList();
+    if (stale.isNotEmpty) {
+      final next = _settings.copyWith(
+        collapsedProviders: _settings.collapsedProviders
+            .where((s) => !stale.contains(s))
+            .toList(),
+      );
+      _settings = next;
+      _store.save(next);
+    }
   }
 
   Future<_SubscriptionResult> _fetchSource(String source) async {
@@ -470,17 +563,18 @@ class _HomeScreenState extends State<HomeScreen> {
                 ? 'format=xray-json'
                 : '${uri.query}&format=xray-json',
           );
-    final response = await http
-        .get(
-          request,
-          headers: {
-            // Happ держим для сторонних провайдеров: с ним отдаётся Xray JSON.
-            'User-Agent': userAgent(),
-            'Accept': 'application/json',
-            'X-HWID': hwid,
-          },
-        )
-        .timeout(const Duration(seconds: 20));
+    final headers = {
+      // Happ держим для сторонних провайдеров: с ним отдаётся Xray JSON.
+      'User-Agent': userAgent(),
+      'Accept': 'application/json',
+      'X-HWID': hwid,
+    };
+    final client = debugSubscriptionClient;
+    final response =
+        await (client == null
+                ? http.get(request, headers: headers)
+                : client.get(request, headers: headers))
+            .timeout(const Duration(seconds: 20));
     if (response.statusCode != 200) {
       throw Exception(
         subscriptionFailure(
@@ -491,17 +585,24 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     final body = utf8.decode(response.bodyBytes);
     // Профиль маршрутизации: заголовок `routing` или строка в теле подписки.
-    final geoHours = parseGeoUpdateHours(
+    // Тело может быть base64 — разворачиваем его тем же правилом, что парсер.
+    final text = subscriptionText(body);
+    final headerHours = parseGeoUpdateHours(
       response.headers['routing-geo-update-interval'],
     );
+    final geoHours = headerHours > 0 ? headerHours : parseGeoIntervalBody(text);
     final routing =
-        parseRoutingProfile(response.headers['routing'], geoUpdateHours: geoHours) ??
-        parseRoutingBody(body, geoUpdateHours: geoHours);
+        parseRoutingProfile(
+          response.headers['routing'],
+          geoUpdateHours: geoHours,
+        ) ??
+        parseRoutingBody(text, geoUpdateHours: geoHours);
     return _SubscriptionResult(
       parseSubscription(body),
       announce: _decodeHeaderValue(response.headers['announce']),
       title: _decodeHeaderValue(response.headers['profile-title']),
       routing: routing,
+      traffic: TrafficInfo.parse(response.headers['subscription-userinfo']),
     );
   }
 
@@ -516,11 +617,40 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _notice = 'Сначала выберите сервер.');
       return;
     }
+    final blocker = _connectBlocker();
+    if (blocker != null) {
+      setState(() => _notice = blocker);
+      return;
+    }
     setState(() => _notice = null);
     await _prepareGeoFor(server);
     await _vpn.connect(
       server,
-      killSwitch: _settings.killSwitch,
+      splitMode: _settings.splitMode,
+      splitApps: _settings.splitApps,
+      assetDir: _assetDirForSource(_sourceOf(server) ?? ''),
+    );
+  }
+
+  /// Причина, по которой подключаться с текущими настройками нельзя.
+  String? _connectBlocker() {
+    if (_settings.splitMode == SplitMode.only && _settings.splitApps.isEmpty) {
+      return 'В режиме «только выбранные» отметьте хотя бы одно приложение.';
+    }
+    return null;
+  }
+
+  /// Перезапускает туннель: native читает маршрутизацию приложений только на
+  /// старте, поэтому новые настройки иначе не применятся.
+  Future<void> _reconnectTunnel() async {
+    final server = _selected ?? _vpn.selected;
+    if (server == null || !_vpn.connected) return;
+    if (_connectBlocker() != null) return;
+    await _vpn.disconnect();
+    if (!mounted) return;
+    await _prepareGeoFor(server);
+    await _vpn.connect(
+      server,
       splitMode: _settings.splitMode,
       splitApps: _settings.splitApps,
       assetDir: _assetDirForSource(_sourceOf(server) ?? ''),
@@ -550,15 +680,23 @@ class _HomeScreenState extends State<HomeScreen> {
         geo: _ensureGeo,
         sourceTitle: _providerTitle,
         onChanged: (next) {
+          final previous = _settings;
           final reschedule =
               next.subscriptionRefreshMinutes !=
-              _settings.subscriptionRefreshMinutes;
-          final themeChanged = next.darkTheme != _settings.darkTheme;
+              previous.subscriptionRefreshMinutes;
+          final themeChanged = next.darkTheme != previous.darkTheme;
+          // Маршрутизация приложений уходит в native только при подключении —
+          // чтобы настройка не осталась «на бумаге», туннель перезапускаем.
+          final reconnect =
+              _vpn.connected &&
+              (next.splitMode != previous.splitMode ||
+                  !listEquals(next.splitApps, previous.splitApps));
           setState(() => _settings = next);
           _store.save(next);
           // Перестраивать MaterialApp на каждый переключатель незачем.
           if (themeChanged) widget.onThemeChanged?.call(next.darkTheme);
           if (reschedule) _scheduleRefresh();
+          if (reconnect) unawaited(_reconnectTunnel());
         },
         onRemoveSource: (source) async {
           final confirm = await showDialog<bool>(
@@ -588,7 +726,8 @@ class _HomeScreenState extends State<HomeScreen> {
             _forgetSource(source);
             _rebuildServers();
           });
-          await _store.save(next);
+          // `_forgetSource` мог дополнительно почистить свёрнутые блоки.
+          await _store.save(_settings);
           return true;
         },
       ),
@@ -621,13 +760,18 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _autoSelect() async {
     final candidates = _servers.where((s) => s.hasEndpoint).toList();
     if (candidates.isEmpty) return;
+    final blocker = _connectBlocker();
+    if (blocker != null) {
+      setState(() => _notice = blocker);
+      return;
+    }
     final best = [...candidates]
       ..sort((a, b) => (a.pingMs ?? 1 << 30).compareTo(b.pingMs ?? 1 << 30));
     setState(() => _selected = best.first);
+    await _rememberSelection(best.first);
     await _prepareGeoFor(best.first);
     await _vpn.switchTo(
       best.first,
-      killSwitch: _settings.killSwitch,
       splitMode: _settings.splitMode,
       splitApps: _settings.splitApps,
       assetDir: _assetDirForSource(_sourceOf(best.first) ?? ''),
@@ -638,11 +782,16 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _selectServer(Server server) async {
     if (_vpn.busy || _selected == server) return;
     setState(() => _selected = server);
+    await _rememberSelection(server);
     if (_vpn.connected) {
+      final blocker = _connectBlocker();
+      if (blocker != null) {
+        setState(() => _notice = blocker);
+        return;
+      }
       await _prepareGeoFor(server);
       await _vpn.switchTo(
         server,
-        killSwitch: _settings.killSwitch,
         splitMode: _settings.splitMode,
         splitApps: _settings.splitApps,
         assetDir: _assetDirForSource(_sourceOf(server) ?? ''),
@@ -883,6 +1032,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final vpn = _vpn.status;
     final selected = _selected;
     final connected = vpn.state == VpnState.connected;
+    // Пока идёт подключение или отключение, кнопка показывает процесс и не
+    // принимает нажатия: повторное нажатие всё равно игнорировалось бы, но
+    // пользователь должен видеть, что запрос уже принят.
+    final busy =
+        vpn.state == VpnState.connecting || vpn.state == VpnState.disconnecting;
 
     final stateText = switch (vpn.state) {
       VpnState.connected => 'VPN подключён',
@@ -891,6 +1045,12 @@ class _HomeScreenState extends State<HomeScreen> {
       VpnState.error => vpn.error ?? 'Ошибка',
       VpnState.unsupported => 'VPN не поддерживается',
       _ => 'VPN выключен',
+    };
+    final buttonText = switch (vpn.state) {
+      VpnState.connecting => 'ПОДКЛЮЧЕНИЕ…',
+      VpnState.disconnecting => 'ОТКЛЮЧЕНИЕ…',
+      VpnState.connected => 'ОТКЛЮЧИТЬСЯ',
+      _ => 'ПОДКЛЮЧИТЬСЯ',
     };
     final accent = switch (vpn.state) {
       VpnState.connected => Palette.active,
@@ -993,14 +1153,22 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               // Отключение не зависит от выбранного сервера: если туннель
-              // поднят, кнопка должна работать всегда.
-              onPressed: connected || selected != null ? _toggleVpn : null,
-              icon: Icon(
-                connected ? Icons.power_settings_new : Icons.power,
-                size: 18,
-              ),
+              // поднят, кнопка работает всегда.
+              onPressed: busy
+                  ? null
+                  : (connected || selected != null ? _toggleVpn : null),
+              icon: busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      connected ? Icons.power_settings_new : Icons.power,
+                      size: 18,
+                    ),
               label: Text(
-                connected ? 'ОТКЛЮЧИТЬСЯ' : 'ПОДКЛЮЧИТЬСЯ',
+                buttonText,
                 style: const TextStyle(
                   fontSize: 15.5,
                   fontWeight: FontWeight.w700,
@@ -1113,7 +1281,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         const SizedBox(height: 8),
-        if (_loading && _servers.isEmpty)
+        if (_settings.sources.isEmpty && _loading)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 24),
             child: Center(child: CircularProgressIndicator()),
@@ -1166,7 +1334,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final error = _sourceErrors[source];
     final announce = _announces[source];
     final refreshing = _refreshing.contains(source);
-    final open = !(_providerCollapsed[source] ?? false);
+    final open = !_settings.collapsedProviders.contains(source);
+    final traffic = _traffic[source];
     // При поиске блоки без совпадений не показываем.
     if (_search.trim().isNotEmpty && visible.isEmpty) {
       return const SizedBox.shrink();
@@ -1187,98 +1356,111 @@ class _HomeScreenState extends State<HomeScreen> {
               borderRadius: BorderRadius.circular(3),
               side: const BorderSide(color: Palette.borderGold),
             ),
-            child: ListTile(
-              contentPadding: const EdgeInsets.only(left: 12, right: 4),
-              leading: const Icon(Icons.cloud_outlined, color: Palette.rust),
-              title: Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      _providerTitle(source),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  contentPadding: const EdgeInsets.only(left: 12, right: 4),
+                  leading: const Icon(
+                    Icons.cloud_outlined,
+                    color: Palette.rust,
                   ),
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 1,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: Palette.borderGold),
-                    ),
-                    child: Text(
-                      '${servers.length}',
-                      style: monoStyle(context, size: 11.5),
-                    ),
-                  ),
-                ],
-              ),
-              subtitle: subtitle == null || subtitle.isEmpty
-                  ? null
-                  : Text(
-                      subtitle,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.35,
-                        color: error != null ? Palette.danger : null,
+                  title: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          _providerTitle(source),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ),
-                    ),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    tooltip: 'Пинг этой подписки',
-                    icon: const Icon(Icons.speed, size: 20),
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 34,
-                      minHeight: 34,
-                    ),
-                    onPressed: servers.isEmpty
-                        ? null
-                        : () => _pingSource(source),
-                  ),
-                  if (refreshing)
-                    const Padding(
-                      padding: EdgeInsets.all(10),
-                      child: SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: Palette.borderGold),
+                        ),
+                        child: Text(
+                          '${servers.length}',
+                          style: monoStyle(context, size: 11.5),
+                        ),
                       ),
-                    )
-                  else
-                    IconButton(
-                      tooltip: 'Обновить подписку',
-                      icon: const Icon(Icons.refresh, size: 20),
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 34,
-                        minHeight: 34,
-                      ),
-                      onPressed: () => _refreshSource(source),
-                    ),
-                  IconButton(
-                    tooltip: open ? 'Свернуть подписку' : 'Развернуть подписку',
-                    icon: Icon(open ? Icons.expand_less : Icons.expand_more),
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 34,
-                      minHeight: 34,
-                    ),
-                    onPressed: () =>
-                        setState(() => _providerCollapsed[source] = open),
+                    ],
                   ),
-                ],
-              ),
-              onTap: () => setState(() => _providerCollapsed[source] = open),
+                  subtitle: subtitle == null || subtitle.isEmpty
+                      ? null
+                      : Text(
+                          subtitle,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.35,
+                            color: error != null ? Palette.danger : null,
+                          ),
+                        ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'Пинг этой подписки',
+                        icon: const Icon(Icons.speed, size: 20),
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 34,
+                          minHeight: 34,
+                        ),
+                        onPressed: servers.isEmpty
+                            ? null
+                            : () => _pingSource(source),
+                      ),
+                      if (refreshing)
+                        const Padding(
+                          padding: EdgeInsets.all(10),
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        )
+                      else
+                        IconButton(
+                          tooltip: 'Обновить подписку',
+                          icon: const Icon(Icons.refresh, size: 20),
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 34,
+                            minHeight: 34,
+                          ),
+                          onPressed: () => _refreshSource(source),
+                        ),
+                      IconButton(
+                        tooltip: open
+                            ? 'Свернуть подписку'
+                            : 'Развернуть подписку',
+                        icon: Icon(
+                          open ? Icons.expand_less : Icons.expand_more,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 34,
+                          minHeight: 34,
+                        ),
+                        onPressed: () => _setProviderCollapsed(source, open),
+                      ),
+                    ],
+                  ),
+                  onTap: () => _setProviderCollapsed(source, open),
+                ),
+                // Расход трафика провайдера — как в Happ: над списком серверов.
+                if (traffic != null) ProviderTrafficBar(traffic: traffic),
+              ],
             ),
           ),
           if (open) _serverList(visible),
@@ -1329,10 +1511,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const Spacer(),
-                Icon(
-                  open ? Icons.expand_less : Icons.expand_more,
-                  size: 18,
-                ),
+                Icon(open ? Icons.expand_less : Icons.expand_more, size: 18),
               ],
             ),
           ),

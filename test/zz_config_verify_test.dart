@@ -46,6 +46,11 @@ void main() {
 
       final catchAll = rules.isNotEmpty ? _describe(rules.last) : 'нет правил';
       final dangling = _danglingTargets(outbounds, rules);
+      // Правило, ссылающееся на несуществующий выход/балансер, Xray принимает,
+      // но соединения по нему рвутся — такой конфиг не должен проходить проверку.
+      if (dangling.isNotEmpty) {
+        failures.add('$name (битые ссылки: $dangling)');
+      }
 
       final r = Process.runSync(xray, ['run', '-test', '-c', path]);
       final ok = r.exitCode == 0;
@@ -101,6 +106,14 @@ void main() {
           File(path).writeAsStringSync(
             const JsonEncoder.withIndent('  ').convert(cfg),
           );
+          final outbounds = (cfg['outbounds'] as List).cast<Map>();
+          final splitRouting = cfg['routing'] as Map?;
+          final splitRules = (splitRouting?['rules'] as List? ?? const [])
+              .cast<Map>();
+          final dangling = _danglingTargets(outbounds, splitRules);
+          if (dangling.isNotEmpty) {
+            failures.add('$name (битые ссылки: $dangling)');
+          }
           final r = Process.runSync(xray, ['run', '-test', '-c', path]);
           final ok = r.exitCode == 0;
           if (!ok && !_isProviderDataError('${r.stderr}${r.stdout}')) failures.add(name);

@@ -12,7 +12,6 @@ class AppSettings {
   final bool automatic;
   final int subscriptionRefreshMinutes;
   final bool darkTheme;
-  final bool killSwitch;
 
   /// Маршрутизация отдельных приложений (только Android):
   /// [SplitMode.off] — через VPN идут все, [only] — только выбранные,
@@ -20,15 +19,24 @@ class AppSettings {
   final SplitMode splitMode;
   final List<String> splitApps;
 
+  /// Свёрнутые блоки провайдеров в списке серверов (значения — источники
+  /// подписки). Держим только свёрнутые: новые подписки по умолчанию открыты.
+  final List<String> collapsedProviders;
+
+  /// Ключ последнего выбранного сервера — выбор и подсветка строки переживают
+  /// перезапуск приложения.
+  final String? selectedServerKey;
+
   const AppSettings({
     this.sources = const [],
     this.grouped = false,
     this.automatic = true,
     this.subscriptionRefreshMinutes = 60,
     this.darkTheme = true,
-    this.killSwitch = false,
     this.splitMode = SplitMode.off,
     this.splitApps = const [],
+    this.collapsedProviders = const [],
+    this.selectedServerKey,
   });
 
   AppSettings copyWith({
@@ -37,9 +45,10 @@ class AppSettings {
     bool? automatic,
     int? subscriptionRefreshMinutes,
     bool? darkTheme,
-    bool? killSwitch,
     SplitMode? splitMode,
     List<String>? splitApps,
+    List<String>? collapsedProviders,
+    String? selectedServerKey,
   }) {
     return AppSettings(
       sources: sources ?? this.sources,
@@ -48,9 +57,10 @@ class AppSettings {
       subscriptionRefreshMinutes:
           subscriptionRefreshMinutes ?? this.subscriptionRefreshMinutes,
       darkTheme: darkTheme ?? this.darkTheme,
-      killSwitch: killSwitch ?? this.killSwitch,
       splitMode: splitMode ?? this.splitMode,
       splitApps: splitApps ?? this.splitApps,
+      collapsedProviders: collapsedProviders ?? this.collapsedProviders,
+      selectedServerKey: selectedServerKey ?? this.selectedServerKey,
     );
   }
 }
@@ -75,10 +85,11 @@ class SettingsStore {
   static const _kAutomatic = 'automatic';
   static const _kRefresh = 'subscriptionRefreshMinutes';
   static const _kTheme = 'darkTheme';
-  static const _kKillSwitch = 'killSwitch';
   static const _kSplitMode = 'splitMode';
   static const _kSplitApps = 'splitApps';
   static const _kDeviceId = 'deviceId';
+  static const _kCollapsedProviders = 'collapsedProviders';
+  static const _kSelectedServer = 'selectedServerKey';
 
   /// Префикс ключа сохранённого HWID: `hwid:<origin>`.
   static const _kHwid = 'hwid';
@@ -91,9 +102,10 @@ class SettingsStore {
       automatic: prefs.getBool(_kAutomatic) ?? true,
       subscriptionRefreshMinutes: prefs.getInt(_kRefresh) ?? 60,
       darkTheme: prefs.getBool(_kTheme) ?? true,
-      killSwitch: prefs.getBool(_kKillSwitch) ?? false,
       splitMode: SplitMode.fromName(prefs.getString(_kSplitMode)),
       splitApps: prefs.getStringList(_kSplitApps) ?? const [],
+      collapsedProviders: prefs.getStringList(_kCollapsedProviders) ?? const [],
+      selectedServerKey: prefs.getString(_kSelectedServer),
     );
   }
 
@@ -104,9 +116,15 @@ class SettingsStore {
     await prefs.setBool(_kAutomatic, s.automatic);
     await prefs.setInt(_kRefresh, s.subscriptionRefreshMinutes);
     await prefs.setBool(_kTheme, s.darkTheme);
-    await prefs.setBool(_kKillSwitch, s.killSwitch);
     await prefs.setString(_kSplitMode, s.splitMode.name);
     await prefs.setStringList(_kSplitApps, s.splitApps);
+    await prefs.setStringList(_kCollapsedProviders, s.collapsedProviders);
+    final selected = s.selectedServerKey;
+    if (selected == null) {
+      await prefs.remove(_kSelectedServer);
+    } else {
+      await prefs.setString(_kSelectedServer, selected);
+    }
   }
 
   /// HWID для конкретного HTTPS-провайдера. Значение один раз сохраняется в
@@ -138,12 +156,12 @@ class SettingsStore {
   }
 
   Future<String> _uuidHwid(String origin) async {
-    final bytes = Uint8List.fromList(_hmacSha256(await _deviceId(), origin).sublist(0, 16));
+    final bytes = Uint8List.fromList(
+      _hmacSha256(await _deviceId(), origin).sublist(0, 16),
+    );
     bytes[6] = (bytes[6] & 0x0f) | 0x40; // версия 4
     bytes[8] = (bytes[8] & 0x3f) | 0x80; // вариант RFC 4122
-    final hex = bytes
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join();
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
         '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
         '${hex.substring(20, 32)}';

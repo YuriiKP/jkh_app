@@ -120,6 +120,9 @@ class _AppRoutingDialogState extends State<AppRoutingDialog> {
   Widget build(BuildContext context) {
     final muted = Theme.of(context).textTheme.bodySmall?.color ??
         Palette.textMuted;
+    // С открытой клавиатурой выбор режима уже сделан — прячем его, иначе
+    // список приложений не помещается в диалог.
+    final typing = MediaQuery.of(context).viewInsets.bottom > 0;
     return AlertDialog(
       backgroundColor: cardColor(context),
       title: const Text('Маршрутизация приложений'),
@@ -129,24 +132,30 @@ class _AppRoutingDialogState extends State<AppRoutingDialog> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _modeTile(SplitMode.off, 'Все приложения', 'Весь трафик идёт через VPN'),
-            _modeTile(
-              SplitMode.only,
-              'Только выбранные',
-              'Через VPN идут только отмеченные приложения',
-            ),
-            _modeTile(
-              SplitMode.except,
-              'Все, кроме выбранных',
-              'Отмеченные приложения ходят мимо VPN',
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: const Text('Показывать системные'),
-              value: _showSystem,
-              onChanged: (v) => setState(() => _showSystem = v),
-            ),
+            if (!typing) ...[
+              _modeTile(
+                SplitMode.off,
+                'Все приложения',
+                'Весь трафик идёт через VPN',
+              ),
+              _modeTile(
+                SplitMode.only,
+                'Только выбранные',
+                'Через VPN идут только отмеченные приложения',
+              ),
+              _modeTile(
+                SplitMode.except,
+                'Все, кроме выбранных',
+                'Отмеченные приложения ходят мимо VPN',
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Показывать системные'),
+                value: _showSystem,
+                onChanged: (v) => setState(() => _showSystem = v),
+              ),
+            ],
             TextField(
               onChanged: (v) => setState(() => _search = v),
               decoration: const InputDecoration(

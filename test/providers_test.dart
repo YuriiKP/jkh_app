@@ -1,8 +1,14 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:jkh_app/home_screen.dart';
 import 'package:jkh_app/main.dart';
 
 /// Две подписки должны показываться двумя блоками, у каждого свои кнопки
@@ -71,7 +77,70 @@ vless://33333333-3333-3333-3333-333333333333@b1.example.com:443?security=tls&typ
     expect(find.byKey(const ValueKey('provider:$second')), findsOneWidget);
 
     // На Windows при старте запускается `xray.exe version`.
-    await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 2)));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(seconds: 2)),
+    );
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+  });
+
+  testWidgets('во время обновления блоки подписок уже видны', (tester) async {
+    const source = 'https://p.example.com/sub/1';
+    final gate = Completer<void>();
+    debugSubscriptionClient = MockClient((request) async {
+      await gate.future;
+      return http.Response.bytes(utf8.encode(first), 200);
+    });
+    addTearDown(() => debugSubscriptionClient = null);
+    SharedPreferences.setMockInitialValues({
+      'sources': [source],
+    });
+    await tester.pumpWidget(const JkhApp());
+    for (var i = 0; i < 3; i++) {
+      await tester.pump();
+    }
+
+    // Пока подписка грузится — её блок уже на месте, с кружком обновления.
+    final block = find.byKey(const ValueKey('provider:$source'));
+    expect(block, findsOneWidget);
+    expect(
+      find.descendant(of: block, matching: find.text('p.example.com')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: block,
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: block, matching: find.text('Первый А')),
+      findsNothing,
+    );
+
+    // Загрузка закончилась — серверы появились, кружок сменился кнопкой.
+    gate.complete();
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(
+      find.descendant(
+        of: block,
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: block, matching: find.text('Первый А')),
+      findsOneWidget,
+    );
+    expect(find.byTooltip('Обновить подписку'), findsOneWidget);
+
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(seconds: 2)),
+    );
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 300));
     }
@@ -96,7 +165,9 @@ vless://33333333-3333-3333-3333-333333333333@b1.example.com:443?security=tls&typ
     expect(subtitle.style?.fontStyle, isNull, reason: 'без курсива');
     expect(subtitle.maxLines, isNull, reason: 'текст не обрезается');
 
-    await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 2)));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(seconds: 2)),
+    );
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 300));
     }
